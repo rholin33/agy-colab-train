@@ -308,7 +308,7 @@ export function getAccessToken({ gcloudCmd, cloudSdkConfig, manualToken } = {}) 
   let out;
   if (process.platform === 'win32' && /\.(cmd|bat)$/i.test(gcloud)) {
     // Node 20.12+ throws EINVAL if spawning .cmd directly without cmd.exe.
-    const cmdLine = `"\\"${gcloud}\\" auth application-default print-access-token"`;
+    const cmdLine = `""${gcloud}" auth application-default print-access-token"`;
     out = execFileSync(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', cmdLine], {
       encoding: 'utf8',
       timeout: 45_000,
