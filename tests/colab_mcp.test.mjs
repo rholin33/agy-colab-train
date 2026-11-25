@@ -813,16 +813,23 @@ test('agy-colab-train MCP server full offline suite', async (t) => {
     assert.equal(listAfter.structuredContent.cachedRuntime, null);
   });
 
-  await t.test('9. colab_client.getToken(true) force-refreshes cached ADC token', async () => {
+  await t.test('9. colab_client.getToken(true) force-refreshes cached ADC token and retries transient TLS errors', async () => {
     const counterFile = path.join(tmpDir, 'tok-counter.txt');
+    const failOnceFile = path.join(tmpDir, 'tok-fail-once.flag');
     fs.writeFileSync(counterFile, '0', 'utf8');
+    fs.writeFileSync(failOnceFile, '1', 'utf8');
     const tokScript = path.join(tmpDir, 'mock_gcloud.py');
     fs.writeFileSync(
       tokScript,
       [
         'import pathlib, sys',
         `p = pathlib.Path(${JSON.stringify(counterFile)})`,
+        `f = pathlib.Path(${JSON.stringify(failOnceFile)})`,
         'n = int(p.read_text()) + 1',
+        'if n == 3 and f.exists():',
+        '    f.unlink()',
+        '    sys.stderr.write("ERROR: SSLEOFError(8, \'[SSL: UNEXPECTED_EOF_WHILE_READING]\')\\n")',
+        '    sys.exit(1)',
         'p.write_text(str(n))',
         'print(f"adc-tok-{n}")',
       ].join('\n'),
@@ -842,6 +849,7 @@ test('agy-colab-train MCP server full offline suite', async (t) => {
     assert.equal(tokClient.getToken(false), 'adc-tok-1');
     assert.equal(tokClient.getToken(true), 'adc-tok-2');
     assert.equal(tokClient.getToken(false), 'adc-tok-2');
+    assert.equal(tokClient.getToken(true), 'adc-tok-3');
   });
 
   await t.test('10. invalid Drive paths fail fast without creating any runtime, and fast path makes zero Drive calls', async () => {

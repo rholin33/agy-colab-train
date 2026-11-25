@@ -19,7 +19,7 @@ export const SPECS = {
 };
 
 export function isTransientOrTimeoutError(msg) {
-  return /timeout|timed out|deadline|502|503|504|ETIMEDOUT|ECONNRESET|EPIPE|socket|terminated|closed|Request timeout/i.test(
+  return /timeout|timed out|deadline|502|503|504|ETIMEDOUT|ECONNRESET|ECONNREFUSED|EAI_AGAIN|EPIPE|socket|terminated|closed|Request timeout|SSLEOFError|UNEXPECTED_EOF|Max retries exceeded|ConnectionResetError/i.test(
     String(msg || '')
   );
 }
@@ -305,24 +305,36 @@ function getAccessToken({ gcloudCmd, cloudSdkConfig, manualToken, forceRefresh =
   const env = { ...process.env };
   if (cloudSdkConfig) env.CLOUDSDK_CONFIG = cloudSdkConfig;
 
-  let out;
-  if (process.platform === 'win32' && /\.(cmd|bat)$/i.test(gcloud)) {
-    // Node 20.12+ throws EINVAL if spawning .cmd directly without cmd.exe.
-    const cmdLine = `""${gcloud}" auth application-default print-access-token"`;
-    out = execFileSync(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', cmdLine], {
-      encoding: 'utf8',
-      timeout: 45_000,
-      windowsHide: true,
-      windowsVerbatimArguments: true,
-      env,
-    }).trim();
-  } else {
-    out = execFileSync(gcloud, ['auth', 'application-default', 'print-access-token'], {
-      encoding: 'utf8',
-      timeout: 45_000,
-      windowsHide: true,
-      env,
-    }).trim();
+  let out = '';
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      if (process.platform === 'win32' && /\.(cmd|bat)$/i.test(gcloud)) {
+        // Node 20.12+ throws EINVAL if spawning .cmd directly without cmd.exe.
+        const cmdLine = `""${gcloud}" auth application-default print-access-token"`;
+        out = execFileSync(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', cmdLine], {
+          encoding: 'utf8',
+          timeout: 45_000,
+          windowsHide: true,
+          windowsVerbatimArguments: true,
+          env,
+        }).trim();
+      } else {
+        out = execFileSync(gcloud, ['auth', 'application-default', 'print-access-token'], {
+          encoding: 'utf8',
+          timeout: 45_000,
+          windowsHide: true,
+          env,
+        }).trim();
+      }
+      break;
+    } catch (err) {
+      const detail = `${err?.stderr || ''}\n${err?.message || ''}`;
+      if (attempt < 3 && isTransientOrTimeoutError(detail)) {
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 400 * attempt);
+        continue;
+      }
+      throw err;
+    }
   }
 
   if (!out) throw new Error('no ADC token: run gcloud auth application-default login first');

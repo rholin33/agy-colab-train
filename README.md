@@ -88,18 +88,29 @@ agy-colab-train/
 ## 🚀 授权、安装与使用
 
 ### 1. 前置准备（Google Cloud 一次性授权）
-确保本机已安装 **Node.js 18+**（推荐 20+）与 **Google Cloud SDK (`gcloud`)**，并完成一次 ADC 授权与 Colab API 启用：
+确保本机已安装 **Node.js 18+**（推荐 20+）与 **Google Cloud SDK (`gcloud`)**。由于 Google 会拦截 `gcloud` 默认客户端请求敏感的 `drive` 权限，需要先在自己的 GCP 项目中创建一个桌面端 OAuth 客户端并添加测试用户，再完成 ADC 授权：
+
+1. 创建项目并启用 API（`colaboratory` / `drive` / `cloudresourcemanager`）：
 
 ```powershell
-gcloud auth application-default login --launch-browser `
-  --scopes="https://www.googleapis.com/auth/colaboratory,https://www.googleapis.com/auth/cloud-platform,https://www.googleapis.com/auth/drive,openid,https://www.googleapis.com/auth/userinfo.email"
-
 gcloud projects create <YOUR_PROJECT_ID> --name="colab-train"
-gcloud services enable colaboratory.googleapis.com drive.googleapis.com --project=<YOUR_PROJECT_ID>
-gcloud auth application-default set-quota-project <YOUR_PROJECT_ID>
+gcloud services enable colaboratory.googleapis.com drive.googleapis.com cloudresourcemanager.googleapis.com --project=<YOUR_PROJECT_ID>
 gcloud projects add-iam-policy-binding <YOUR_PROJECT_ID> `
   --member="user:<YOUR_EMAIL>" --role="roles/serviceusage.serviceUsageConsumer"
 ```
+
+2. 在 [Google Auth Platform](https://console.cloud.google.com/auth/overview) 中配置该项目的 OAuth 同意屏幕（受众群体选 **External**，并在 **Test users** 中添加你自己的 `<YOUR_EMAIL>`），随后在 **Clients → Create client** 选择 **Desktop app**（若用于 Agent / MCP 调用，可勾选 *Use this client for an AI-powered agent*）并下载 `client_secret.json`；
+3. 使用 `--client-id-file` 完成本地 ADC 登录并绑定配额项目：
+
+```powershell
+gcloud auth application-default login --launch-browser `
+  --client-id-file="<PATH_TO_client_secret.json>" `
+  --scopes="https://www.googleapis.com/auth/colaboratory,https://www.googleapis.com/auth/cloud-platform,https://www.googleapis.com/auth/drive,openid,https://www.googleapis.com/auth/userinfo.email"
+
+gcloud auth application-default set-quota-project <YOUR_PROJECT_ID>
+```
+
+> 若仅需运行训练而不使用 Google Drive 同步，可省略 `--client-id-file` 与 `drive` scope。
 
 ### 2. 安装到 Antigravity（Windows）
 

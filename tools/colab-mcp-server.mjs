@@ -436,8 +436,9 @@ const tools = {
         let drivePost = null;
         let driveError = null;
         if (hasPostDrive) {
-          const pushToken = client.getToken(true);
+          let pushToken = '';
           try {
+            pushToken = client.getToken(true);
             drivePost = await runDriveStep(session, retries, {
               token: pushToken,
               quota_project: QUOTA_PROJECT,
