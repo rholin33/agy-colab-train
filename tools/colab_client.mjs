@@ -294,9 +294,10 @@ function clearTokenCache(cloudSdkConfig) {
 }
 
 /** Retrieve OAuth access token via ADC or manual override, with 45-min memory cache. */
-function getAccessToken({ gcloudCmd, cloudSdkConfig, manualToken } = {}) {
+function getAccessToken({ gcloudCmd, cloudSdkConfig, manualToken, forceRefresh = false } = {}) {
   if (manualToken) return manualToken;
   const cacheKey = cloudSdkConfig || '__default__';
+  if (forceRefresh) tokenCache.delete(cacheKey);
   const hit = tokenCache.get(cacheKey);
   if (hit && Date.now() < hit.exp) return hit.token;
 
@@ -604,5 +605,11 @@ export function createColabClient(opts = {}) {
     return { ok: true, remotePath: `/${rel}`, localPath: abs, bytes: out.length, via: 'contents' };
   }
 
-  return { callTool, getConnectionInfo, uploadFile, downloadFile };
+  return {
+    callTool,
+    getConnectionInfo,
+    uploadFile,
+    downloadFile,
+    getToken: (forceRefresh = false) => getAccessToken({ ...opts, forceRefresh }),
+  };
 }

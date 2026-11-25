@@ -21,9 +21,15 @@
 - **600 秒断流自动续接（`executionId` Reattach）**：
   - Colab 官方 MCP 单次 `execute_code` 超时上限约 600 秒；遇到超时、502/503/504 或网络瞬断时，服务端会复用**同一个 `executionId`**（也可显式传入 `executionId`）自动重新挂载并继续等待输出（`maxReattach` 默认 `6`，上限 `36`）。
 
-### 3. 数据集、代码与模型产物传输
+### 3. 数据集、代码与模型产物传输（本地 & Google Drive 直连同步）
 - **流式分块上传（`colab_upload`）**：将本地脚本、配置或数据集上传至容器 `/content/<remotePath>`，自动创建远端父目录；超过 `4 MiB` 自动按 `4 MiB` 切片逐块流式读取上传（不将整文件载入内存），单块遇瞬断自动重试最多 3 次。
 - **流式原子落盘下载（`colab_download`）**：从 `/content/<remotePath>` 拉取 checkpoint（`.pt` / `.safetensors`）、训练日志或评估结果；优先走 `/files/` 流式写入 `.part` 临时文件后原子重命名，失败自动回退 `/api/contents` 通道。
+- **Google Drive 直连同步（`colab_run_script` 内置 `drivePull` / `drivePush` / `saveScriptToDrive`）**：
+  - 无需交互式 `google.colab.drive.mount()`，通过纯 Python 标准库实现的 [tools/colab_drive_helper.py](tools/colab_drive_helper.py) 在隔离命名空间中直接调用 Google Drive REST API v3（支持 `X-Goog-User-Project` 配额项目、8 MiB 分块断点续传 `HTTP 308` 与瞬断重试）；
+  - `saveScriptToDrive`：在执行前将提交的本地 `.py` 脚本原样归档到 Google Drive；
+  - `drivePull`：执行前从 Drive 递归拉取数据集/预训练权重到 Colab 运行时（自动跳过 Google Docs 等原生文档，单文件拉取原生文档会直接拒绝）；
+  - `drivePush`：执行后刷新 OAuth Token 并递归推送 checkpoint/日志回 Drive（同名文件原地 `PATCH` 覆盖，支持 0 字节文件）；即使用户脚本执行报错，仍会以 `allowMissing: true` 尽力回传已有 checkpoint 后再销毁实例，同时保留 `ok: false`；
+  - **安全隔离**：Token 仅在内存中通过隔离命名空间使用并在 `finally` 中清除引用，不落盘、不打印、不注入训练脚本的 `os.environ`。
 
 ### 4. 底层运行保障与 Antigravity 集成
 - **全自动鉴权与故障自愈**：通过本地 `gcloud` ADC 刷新 OAuth Token（内存缓存 45 分钟）；遇 `HTTP 401` 自动清缓存重新鉴权，遇 MCP 会话（`mcp-session-id`）过期自动重新 `initialize` 并重试请求。
@@ -39,7 +45,7 @@
 | :--- | :--- | :--- |
 | `colab_specs` | — | 列出账号可用 GPU/CPU/TPU 规格与资格 |
 | `colab_ensure_runtime` | `spec` | 创建或复用同规格且存活的保留运行时 |
-| `colab_run_script` | `path`, `spec`, `keep`, `runtime`, `env`, `executionId`, `maxReattach` | 提交本地 `.py` 脚本到 Colab 执行（支持 `os.environ` 注入、断流续接与 `try/finally` 清理） |
+| `colab_run_script` | `path`, `spec`, `keep`, `runtime`, `env`, `executionId`, `maxReattach`, `drivePull`, `drivePush`, `saveScriptToDrive` | 提交本地 `.py` 脚本到 Colab 执行（支持 `os.environ` 注入、Drive 读写同步与脚本归档、断流续接与 `try/finally` 清理） |
 | `colab_upload` | `localPath`, `remotePath`, `runtime` | 流式分块上传本地文件到 `/content/<remotePath>` |
 | `colab_download` | `remotePath`, `localPath`, `runtime` | 流式下载 `/content/<remotePath>` 产物到本地 |
 | `colab_list` | — | 查看远端运行中的 runtime 与本地缓存状态 |
@@ -53,7 +59,7 @@
 - 不包含 Blender 3D 渲染农场调度器与冒烟脚本；
 - 不包含 AI 视频 / 音乐 / TTS / ASR 等媒体 Notebook（`cells/`、`notebooks/`）；
 - 不包含内联代码执行工具（统一通过本地 `.py` + `colab_run_script` 执行，脚本保留在本地）；
-- 不支持 `google.colab.drive.mount()` 也不内置 Google Drive REST API：无头 MCP 运行时没有 Colab Web UI 来完成交互式 OAuth 传播，`drive.mount()` 会挂起或失败；同时默认 `cloud-platform` scope 不覆盖 Drive API，刻意不引入 Drive API 以避免额外启用 API 与 OAuth scope 膨胀（训练产物通过 `colab_download` 拉回本地即可）；
+- 不使用交互式 `google.colab.drive.mount()`：无头 MCP 运行时没有 Colab Web UI 来完成交互式 OAuth 传播，`drive.mount()` 会挂起或失败；取而代之的是通过 `colab_run_script` 的 `drivePull` / `drivePush` / `saveScriptToDrive` 直接走 Google Drive REST API v3；
 - 不包含多账号独立 MCP 进程注册脚本；
 - 不包含浏览器 CDP 自动化脚本或常驻上下文规则。
 
@@ -71,6 +77,7 @@ agy-colab-train/
 │       └── SKILL.md                # 按需加载的 Colab 训练工作流技能
 ├── tools/
 │   ├── colab_client.mjs            # 零依赖 MCP JSON-RPC + 代理隧道 + 流式文件传输层
+│   ├── colab_drive_helper.py       # 纯标准库 Google Drive v3 递归同步与断点续传辅助脚本
 │   └── colab-mcp-server.mjs        # stdio MCP 服务端（7 工具）
 └── tests/
     └── colab_mcp.test.mjs          # 基于本地 Mock 服务的离线自动化测试
@@ -85,10 +92,10 @@ agy-colab-train/
 
 ```powershell
 gcloud auth application-default login --launch-browser `
-  --scopes="https://www.googleapis.com/auth/colaboratory,https://www.googleapis.com/auth/cloud-platform,openid,https://www.googleapis.com/auth/userinfo.email"
+  --scopes="https://www.googleapis.com/auth/colaboratory,https://www.googleapis.com/auth/cloud-platform,https://www.googleapis.com/auth/drive,openid,https://www.googleapis.com/auth/userinfo.email"
 
 gcloud projects create <YOUR_PROJECT_ID> --name="colab-train"
-gcloud services enable colaboratory.googleapis.com --project=<YOUR_PROJECT_ID>
+gcloud services enable colaboratory.googleapis.com drive.googleapis.com --project=<YOUR_PROJECT_ID>
 gcloud auth application-default set-quota-project <YOUR_PROJECT_ID>
 gcloud projects add-iam-policy-binding <YOUR_PROJECT_ID> `
   --member="user:<YOUR_EMAIL>" --role="roles/serviceusage.serviceUsageConsumer"
@@ -108,15 +115,16 @@ cd agy-colab-train
 
 1. 调用 `colab_specs` 确认可用 GPU（如 `gpu_t4` / `gpu_l4` / `gpu_a100`）；
 2. 调用 `colab_ensure_runtime({ spec: "gpu_t4" })` 申请保留实例；
-3. 调用 `colab_upload` 上传训练脚本与数据集到 `/content/train/`；
-4. 调用 `colab_run_script({ path: "./train.py", keep: true, env: { EPOCHS: "10" }, maxReattach: 12 })` 启动训练；
-5. 调用 `colab_download` 将 `/content/runs/best.pt` 等产物拉回本地；
-6. 调用 `colab_delete` 释放实例，再调用 `colab_list` 确认零残留。
+3. 调用 `colab_upload` 上传本地训练脚本与数据集到 `/content/train/`（或直接在 `colab_run_script` 中通过 `drivePull` 从 Google Drive 拉取数据集）；
+4. 调用 `colab_run_script({ path: "./train.py", keep: true, env: { EPOCHS: "10" }, maxReattach: 12, saveScriptToDrive: "colab-train/runs/exp1/train.py", drivePull: [{ drivePath: "datasets/exp1", remotePath: "data" }], drivePush: [{ remotePath: "runs", drivePath: "colab-train/runs/exp1/out" }] })` 启动训练；
+5. 若未配置 `drivePush`，可调用 `colab_download` 将 `/content/runs/best.pt` 等产物拉回本地；
+6. 调用 `colab_delete` 释放实例，再调用 `colab_list` 确认零残留（若仅使用 Drive 同步且 `keep: false`，会在执行与 `drivePush` 后自动销毁实例）。
 
 ### 4. 运行离线测试
 
 ```powershell
 node --test tests/colab_mcp.test.mjs
+python -m py_compile tools/colab_drive_helper.py
 ```
 
 ---

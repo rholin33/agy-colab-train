@@ -35,6 +35,7 @@ New-Item -ItemType Directory -Force -Path $pluginDir, "$pluginDir\skills\colab-t
 Copy-Item -Force (Join-Path $repoDir "plugin.json") (Join-Path $pluginDir "plugin.json")
 Copy-Item -Force (Join-Path $repoDir "skills\colab-train\SKILL.md") (Join-Path $pluginDir "skills\colab-train\SKILL.md")
 Copy-Item -Force (Join-Path $repoDir "tools\colab_client.mjs") (Join-Path $pluginDir "tools\colab_client.mjs")
+Copy-Item -Force (Join-Path $repoDir "tools\colab_drive_helper.py") (Join-Path $pluginDir "tools\colab_drive_helper.py")
 Copy-Item -Force (Join-Path $repoDir "tools\colab-mcp-server.mjs") (Join-Path $pluginDir "tools\colab-mcp-server.mjs")
 
 $mcpPath = Join-Path $pluginDir "mcp_config.json"
