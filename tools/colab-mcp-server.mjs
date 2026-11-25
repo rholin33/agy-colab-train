@@ -9,6 +9,7 @@ import {
   createColabClient,
   findGcloud,
   isTransientOrTimeoutError,
+  normalizeRuntimeName,
   pickRuntime,
   pickSession,
 } from './colab_client.mjs';
@@ -20,12 +21,11 @@ const STATE_DIR =
 const STATE = path.join(STATE_DIR, 'state.json');
 const REATTACH_DELAY_MS = Math.max(0, Number(process.env.COLAB_REATTACH_DELAY_MS ?? '3000'));
 const RUNTIME_TTL_MS = 25 * 60 * 1000;
-
-const quotaProject = () => process.env.COLAB_PROJECT || '';
+const QUOTA_PROJECT = process.env.COLAB_PROJECT || '';
 
 const client = createColabClient({
   endpoint: process.env.COLAB_MCP_URL,
-  quotaProject: quotaProject(),
+  quotaProject: QUOTA_PROJECT,
   gcloudCmd: GCLOUD,
   cloudSdkConfig: process.env.CLOUDSDK_CONFIG,
   manualToken: process.env.COLAB_TOKEN,
@@ -55,10 +55,66 @@ function forgetRuntime(targetName) {
   saveState(s);
 }
 
-function normalizeRuntimeName(runtime) {
-  if (!runtime) return '';
-  const r = String(runtime).trim();
-  return r.startsWith('runtimes/') ? r : `runtimes/${r}`;
+/** Insert `import os` + `os.environ` assignments after leading comments, docstrings, and `__future__` imports. */
+function injectEnvVars(code, env) {
+  const entries = env && typeof env === 'object' ? Object.entries(env) : [];
+  if (entries.length === 0) return code;
+
+  const hasBom = code.startsWith('\uFEFF');
+  const body = hasBom ? code.slice(1) : code;
+  const lines = body.split('\n');
+  let i = 0;
+
+  const skipTrivia = () => {
+    while (i < lines.length && /^\s*(?:#.*)?$/.test(lines[i])) i++;
+  };
+
+  skipTrivia();
+
+  // Optional leading module docstring (single or triple quoted) before any statements.
+  if (i < lines.length) {
+    const docMatch = lines[i].match(/^\s*[rRuU]?(?:("""|''')|(["']))/);
+    if (docMatch) {
+      const triple = docMatch[1];
+      if (triple) {
+        const afterOpen = lines[i].slice(docMatch[0].length);
+        if (afterOpen.includes(triple)) {
+          i++;
+        } else {
+          i++;
+          while (i < lines.length && !lines[i].includes(triple)) i++;
+          if (i < lines.length) i++;
+        }
+      } else {
+        i++;
+      }
+      skipTrivia();
+    }
+  }
+
+  while (i < lines.length && /^\s*from\s+__future__\s+import\b/.test(lines[i])) {
+    let parenDepth = 0;
+    let continued = false;
+    while (i < lines.length) {
+      const line = lines[i];
+      for (const ch of line) {
+        if (ch === '#') break;
+        if (ch === '(') parenDepth++;
+        else if (ch === ')') parenDepth = Math.max(0, parenDepth - 1);
+      }
+      continued = line.trimEnd().endsWith('\\');
+      i++;
+      if (parenDepth === 0 && !continued) break;
+    }
+    skipTrivia();
+  }
+
+  const envLines = [
+    'import os',
+    ...entries.map(([k, v]) => `os.environ[${JSON.stringify(String(k))}] = ${JSON.stringify(String(v))}`),
+  ];
+  lines.splice(i, 0, ...envLines);
+  return (hasBom ? '\uFEFF' : '') + lines.join('\n');
 }
 
 async function isRuntimeAlive(runtimeName) {
@@ -140,23 +196,28 @@ const tools = {
     handler: async ({ spec = 'gpu_t4' } = {}) => ensureManagedRuntime(spec),
   },
 
-  colab_exec: {
-    title: 'Run Python on Colab',
+  colab_run_script: {
+    title: 'Run a local Python script on Colab',
     description:
-      'Run Python code on Colab with automatic executionId reattach on transient/600s timeouts. Cleans up session (and runtime when keep=false) in finally.',
+      'Read a local .py script, optionally inject environment variables, and run it on Colab with automatic executionId reattach on transient/600s timeouts. Cleans up session (and runtime when keep=false) in finally.',
     inputSchema: {
       type: 'object',
       properties: {
-        code: { type: 'string', description: 'Python code to execute' },
+        path: { type: 'string', description: 'Absolute or relative path to local .py script' },
         spec: { type: 'string', enum: Object.keys(SPECS), description: 'Runtime spec (default gpu_t4)' },
-        keep: { type: 'boolean', description: 'Keep runtime alive for subsequent upload/exec/download (default false)' },
+        keep: { type: 'boolean', description: 'Keep runtime alive for subsequent upload/run/download (default false)' },
         runtime: { type: 'string', description: 'Optional existing runtime name (runtimes/...)' },
+        env: { type: 'object', additionalProperties: { type: 'string' }, description: 'Optional env vars injected into os.environ' },
         executionId: { type: 'string', description: 'Optional stable executionId to attach/reattach' },
         maxReattach: { type: 'integer', description: 'Max reattach attempts on transient/timeout errors (0..36, default 6)' },
       },
-      required: ['code'],
+      required: ['path'],
     },
-    handler: async ({ code, spec = 'gpu_t4', keep = false, runtime: explicitRuntime, executionId, maxReattach = 6 }) => {
+    handler: async ({ path: p, spec = 'gpu_t4', keep = false, runtime: explicitRuntime, env, executionId, maxReattach = 6 }) => {
+      const file = path.isAbsolute(p) ? p : path.resolve(p);
+      if (!fs.existsSync(file)) return { ok: false, error: `script not found: ${file}` };
+      const code = injectEnvVars(fs.readFileSync(file, 'utf8'), env);
+
       let targetRuntime = normalizeRuntimeName(explicitRuntime);
       let reused = Boolean(targetRuntime);
       if (!targetRuntime) {
@@ -193,19 +254,19 @@ const tools = {
           }
         }
 
-        const p = execRes?.structured || {};
+        const pRes = execRes?.structured || {};
         return {
-          ok: !p.executionError && !execRes?.isError,
+          ok: !pRes.executionError && !execRes?.isError,
           reused,
           runtime: targetRuntime,
           session,
           executionId: execId,
           reattachedCount,
-          stdout: p.stdout ?? execRes?.text ?? '',
-          stderr: p.stderr ?? '',
-          result: p.result ?? null,
-          error: p.executionError ?? null,
-          truncated: !!p.outputTruncated,
+          stdout: pRes.stdout ?? execRes?.text ?? '',
+          stderr: pRes.stderr ?? '',
+          result: pRes.result ?? null,
+          error: pRes.executionError ?? null,
+          truncated: !!pRes.outputTruncated,
         };
       } finally {
         if (session) {
@@ -216,39 +277,6 @@ const tools = {
           forgetRuntime(targetRuntime);
         }
       }
-    },
-  },
-
-  colab_run_script: {
-    title: 'Run a local Python script on Colab',
-    description:
-      'Read a local .py training script, optionally inject environment variables, and run it on Colab with reattach support.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        path: { type: 'string', description: 'Absolute or relative path to local .py script' },
-        spec: { type: 'string', enum: Object.keys(SPECS) },
-        keep: { type: 'boolean' },
-        runtime: { type: 'string' },
-        env: { type: 'object', additionalProperties: { type: 'string' }, description: 'Optional env vars injected into os.environ' },
-        maxReattach: { type: 'integer' },
-      },
-      required: ['path'],
-    },
-    handler: async ({ path: p, spec = 'gpu_t4', keep = false, runtime, env, maxReattach = 6 }) => {
-      const file = path.isAbsolute(p) ? p : path.resolve(p);
-      if (!fs.existsSync(file)) return { ok: false, error: `script not found: ${file}` };
-      let code = fs.readFileSync(file, 'utf8');
-      if (env && typeof env === 'object' && Object.keys(env).length > 0) {
-        const prefix =
-          'import os\n' +
-          Object.entries(env)
-            .map(([k, v]) => `os.environ[${JSON.stringify(String(k))}] = ${JSON.stringify(String(v))}`)
-            .join('\n') +
-          '\n';
-        code = prefix + code;
-      }
-      return tools.colab_exec.handler({ code, spec, keep, runtime, maxReattach });
     },
   },
 
@@ -372,7 +400,7 @@ async function handleMessage(msg) {
         id: msg.id,
         result: {
           content: [{ type: 'text', text: typeof out === 'string' ? out : JSON.stringify(out, null, 2) }],
-          structuredContent: typeof out === 'object' ? out : undefined,
+          structuredContent: out && typeof out === 'object' ? out : undefined,
         },
       });
     } catch (e) {
@@ -420,5 +448,5 @@ for (const sig of ['SIGINT', 'SIGTERM']) {
 }
 
 process.stderr.write(
-  `colab-train MCP ready (gcloud=${GCLOUD}, project=${quotaProject() || '(COLAB_PROJECT not set)'}, stateDir=${STATE_DIR})\n`
+  `colab-train MCP ready (gcloud=${GCLOUD}, project=${QUOTA_PROJECT || '(COLAB_PROJECT not set)'}, stateDir=${STATE_DIR})\n`
 );

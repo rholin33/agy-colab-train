@@ -305,7 +305,7 @@ test('agy-colab-train MCP server full offline suite', async (t) => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  await t.test('1. initialize & tools/list expose exactly 8 training tools', async () => {
+  await t.test('1. initialize & tools/list expose exactly 7 training tools', async () => {
     const init = await mcp.rpc('initialize', { protocolVersion: '2025-06-18' });
     assert.equal(init.result.serverInfo.name, 'colab-train');
     const list = await mcp.rpc('tools/list');
@@ -314,7 +314,6 @@ test('agy-colab-train MCP server full offline suite', async (t) => {
       'colab_delete',
       'colab_download',
       'colab_ensure_runtime',
-      'colab_exec',
       'colab_list',
       'colab_run_script',
       'colab_specs',
@@ -323,16 +322,18 @@ test('agy-colab-train MCP server full offline suite', async (t) => {
   });
 
   await t.test('2. handles split multi-byte UTF-8 JSON-RPC chunks cleanly', async () => {
+    const utf8Script = path.join(tmpDir, '测试脚本.py');
+    fs.writeFileSync(utf8Script, 'print("中文测试训练🚀")\n', 'utf8');
     const reqBuf = Buffer.from(
       JSON.stringify({
         jsonrpc: '2.0',
         id: 9901,
         method: 'tools/call',
-        params: { name: 'colab_exec', arguments: { code: 'print("中文测试训练🚀")', keep: false } },
+        params: { name: 'colab_run_script', arguments: { path: utf8Script, keep: false } },
       }) + '\n',
       'utf8'
     );
-    const splitAt = reqBuf.indexOf(Buffer.from('中文测试')) + 4; // split mid-character
+    const splitAt = reqBuf.indexOf(Buffer.from('测试脚本')) + 4; // split mid-character
     const waitP = mcp.waitForId(9901);
     mcp.sendRawChunk(reqBuf.subarray(0, splitAt));
     await new Promise((r) => setTimeout(r, 15));
@@ -347,9 +348,11 @@ test('agy-colab-train MCP server full offline suite', async (t) => {
     const specsRes = await mcp.callTool('colab_specs', {});
     assert.equal(specsRes.structuredContent.specs[0].accelerator, 'T4');
 
+    const okScript = path.join(tmpDir, 'ok.py');
+    fs.writeFileSync(okScript, 'print(1)\n', 'utf8');
     mock.state.failStaleSessionOnce = true;
     mock.state.sseForNextExec = true;
-    const execRes = await mcp.callTool('colab_exec', { code: 'print(1)', keep: false });
+    const execRes = await mcp.callTool('colab_run_script', { path: okScript, keep: false });
     assert.equal(execRes.structuredContent.ok, true);
   });
 
@@ -381,32 +384,38 @@ test('agy-colab-train MCP server full offline suite', async (t) => {
     await mcp.callTool('colab_delete', {});
   });
 
-  await t.test('5. colab_exec keep=false cleans up session and runtime on execute_code failure', async () => {
+  await t.test('5. colab_run_script keep=false cleans up session and runtime on execute_code failure', async () => {
+    const boomScript = path.join(tmpDir, 'boom.py');
+    fs.writeFileSync(boomScript, 'boom()\n', 'utf8');
     mock.state.deletedSessions.length = 0;
     mock.state.deletedRuntimes.length = 0;
     mock.state.execThrowAfterCreateSession = true;
 
-    const res = await mcp.callTool('colab_exec', { code: 'boom()', keep: false });
+    const res = await mcp.callTool('colab_run_script', { path: boomScript, keep: false });
     assert.equal(res.isError, true);
     assert.equal(mock.state.deletedSessions.length, 1);
     assert.equal(mock.state.deletedRuntimes.length, 1);
     assert.equal(mock.state.runtimes.size, 0);
   });
 
-  await t.test('6. colab_exec reattaches with identical executionId on transient errors', async () => {
+  await t.test('6. colab_run_script reattaches with identical/explicit executionId on transient errors', async () => {
+    const trainScript = path.join(tmpDir, 'reattach.py');
+    fs.writeFileSync(trainScript, 'train()\n', 'utf8');
     mock.state.execCalls.length = 0;
     mock.state.execTransientFailuresBeforeOk = 2;
 
-    const res = await mcp.callTool('colab_exec', {
-      code: 'train()',
+    const res = await mcp.callTool('colab_run_script', {
+      path: trainScript,
       keep: false,
+      executionId: 'custom-exec-123',
       maxReattach: 3,
     });
     assert.equal(res.structuredContent.ok, true);
     assert.equal(res.structuredContent.reattachedCount, 2);
+    assert.equal(res.structuredContent.executionId, 'custom-exec-123');
     assert.equal(mock.state.execCalls.length, 3);
     const ids = new Set(mock.state.execCalls.map((c) => c.executionId));
-    assert.equal(ids.size, 1);
+    assert.deepEqual([...ids], ['custom-exec-123']);
   });
 
   await t.test('7. streaming >4MiB upload and download (/files + /api/contents fallback) preserve SHA-256', async () => {
@@ -438,7 +447,31 @@ test('agy-colab-train MCP server full offline suite', async (t) => {
     await mcp.callTool('colab_delete', {});
   });
 
-  await t.test('8. colab_run_script injects env, colab_list & colab_delete work cleanly', async () => {
+  await t.test('8. colab_run_script env injection respects __future__, missing path fails without runtime, list & delete work', async () => {
+    const missingRes = await mcp.callTool('colab_run_script', {
+      path: path.join(tmpDir, 'does-not-exist.py'),
+    });
+    assert.equal(missingRes.structuredContent.ok, false);
+    assert.match(missingRes.structuredContent.error, /script not found/);
+    assert.equal(mock.state.runtimes.size, 0);
+
+    const futureScript = path.join(tmpDir, 'future_train.py');
+    fs.writeFileSync(
+      futureScript,
+      '#!/usr/bin/env python3\n# -*- coding: utf-8 -*-\nfrom __future__ import annotations\nimport sys\nprint(os.environ.get("EPOCHS"))\n',
+      'utf8'
+    );
+    const futureRes = await mcp.callTool('colab_run_script', {
+      path: futureScript,
+      keep: false,
+      env: { EPOCHS: '5' },
+    });
+    assert.equal(futureRes.structuredContent.ok, true);
+    const injectedCode = futureRes.structuredContent.stdout.replace(/^ran:/, '');
+    const futureIdx = injectedCode.indexOf('from __future__ import annotations');
+    const envIdx = injectedCode.indexOf('os.environ["EPOCHS"] = "5"');
+    assert.ok(futureIdx >= 0 && envIdx > futureIdx);
+
     const scriptPath = path.join(tmpDir, 'train.py');
     fs.writeFileSync(scriptPath, 'import os\nprint(os.environ.get("EPOCHS"))\n', 'utf8');
 

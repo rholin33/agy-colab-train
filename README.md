@@ -14,15 +14,12 @@
 - **实例巡检与销毁（`colab_list` / `colab_delete`）**：列出账号下全部远端活跃 runtime 与本地缓存状态；支持一键销毁指定实例或当前保留实例，防止后台持续扣减计算单元。
 
 ### 2. 远程执行与长训练支持
-- **Python 交互与训练执行（`colab_exec`）**：
-  - 适合执行 `nvidia-smi`、安装训练依赖、冒烟测试或启动训练任务；
-  - 默认 `keep: false`，在 `try/finally` 中确保无论成功或报错/超时都会销毁临时 `session` 与 `runtime`，杜绝僵尸实例；
-  - 传入 `keep: true` 可保留容器与 `/content` 文件，便于分步上传、执行与下载。
+- **本地训练与诊断脚本一键提交（`colab_run_script`）**：
+  - 读取本地 `.py` 文件（包括诊断脚本、冒烟测试与正式训练脚本）提交至 Colab 执行，脚本始终保留在本地；
+  - 默认 `keep: false`，在 `try/finally` 中确保无论成功或报错/超时都会销毁临时 `session` 与 `runtime`，杜绝僵尸实例；传入 `keep: true` 可保留容器与 `/content` 文件，便于分步上传、执行与下载；
+  - 支持通过 `env` 参数（如 `{"EPOCHS": "10", "LR": "1e-4"}`）安全注入远端 `os.environ`（自动插入在 shebang、编码注释、模块 docstring 及 `from __future__ import` 语句之后），无需反复修改训练脚本源码。
 - **600 秒断流自动续接（`executionId` Reattach）**：
-  - Colab 官方 MCP 单次 `execute_code` 超时上限约 600 秒；遇到超时、502/503/504 或网络瞬断时，服务端会复用**同一个 `executionId`** 自动重新挂载并继续等待输出（`maxReattach` 默认 `6`，上限 `36`）。
-- **本地训练脚本一键提交（`colab_run_script`）**：
-  - 读取本地 `.py` 文件提交至 Colab 执行；
-  - 支持通过 `env` 参数（如 `{"EPOCHS": "10", "LR": "1e-4"}`）安全注入远端 `os.environ`，无需反复修改训练脚本源码。
+  - Colab 官方 MCP 单次 `execute_code` 超时上限约 600 秒；遇到超时、502/503/504 或网络瞬断时，服务端会复用**同一个 `executionId`**（也可显式传入 `executionId`）自动重新挂载并继续等待输出（`maxReattach` 默认 `6`，上限 `36`）。
 
 ### 3. 数据集、代码与模型产物传输
 - **流式分块上传（`colab_upload`）**：将本地脚本、配置或数据集上传至容器 `/content/<remotePath>`，自动创建远端父目录；超过 `4 MiB` 自动按 `4 MiB` 切片逐块流式读取上传（不将整文件载入内存），单块遇瞬断自动重试最多 3 次。
@@ -36,14 +33,13 @@
 
 ---
 
-## 🛠️ 暴露的 8 个 MCP 工具
+## 🛠️ 暴露的 7 个 MCP 工具
 
 | 工具名 | 关键参数 | 作用 |
 | :--- | :--- | :--- |
 | `colab_specs` | — | 列出账号可用 GPU/CPU/TPU 规格与资格 |
 | `colab_ensure_runtime` | `spec` | 创建或复用同规格且存活的保留运行时 |
-| `colab_exec` | `code`, `spec`, `keep`, `runtime`, `executionId`, `maxReattach` | 在 Colab 执行 Python 代码（支持断流续接与异常兜底清理） |
-| `colab_run_script` | `path`, `spec`, `keep`, `runtime`, `env`, `maxReattach` | 提交本地 `.py` 训练脚本并注入 `os.environ` |
+| `colab_run_script` | `path`, `spec`, `keep`, `runtime`, `env`, `executionId`, `maxReattach` | 提交本地 `.py` 脚本到 Colab 执行（支持 `os.environ` 注入、断流续接与 `try/finally` 清理） |
 | `colab_upload` | `localPath`, `remotePath`, `runtime` | 流式分块上传本地文件到 `/content/<remotePath>` |
 | `colab_download` | `remotePath`, `localPath`, `runtime` | 流式下载 `/content/<remotePath>` 产物到本地 |
 | `colab_list` | — | 查看远端运行中的 runtime 与本地缓存状态 |
@@ -56,6 +52,8 @@
 为了保持最小体积与高可靠性，本仓库刻意**剔除**了原版中的非训练模块：
 - 不包含 Blender 3D 渲染农场调度器与冒烟脚本；
 - 不包含 AI 视频 / 音乐 / TTS / ASR 等媒体 Notebook（`cells/`、`notebooks/`）；
+- 不包含内联代码执行工具（统一通过本地 `.py` + `colab_run_script` 执行，脚本保留在本地）；
+- 不支持 `google.colab.drive.mount()` 也不内置 Google Drive REST API：无头 MCP 运行时没有 Colab Web UI 来完成交互式 OAuth 传播，`drive.mount()` 会挂起或失败；同时默认 `cloud-platform` scope 不覆盖 Drive API，刻意不引入 Drive API 以避免额外启用 API 与 OAuth scope 膨胀（训练产物通过 `colab_download` 拉回本地即可）；
 - 不包含多账号独立 MCP 进程注册脚本；
 - 不包含浏览器 CDP 自动化脚本或常驻上下文规则。
 
@@ -73,7 +71,7 @@ agy-colab-train/
 │       └── SKILL.md                # 按需加载的 Colab 训练工作流技能
 ├── tools/
 │   ├── colab_client.mjs            # 零依赖 MCP JSON-RPC + 代理隧道 + 流式文件传输层
-│   └── colab-mcp-server.mjs        # stdio MCP 服务端（8 工具）
+│   └── colab-mcp-server.mjs        # stdio MCP 服务端（7 工具）
 └── tests/
     └── colab_mcp.test.mjs          # 基于本地 Mock 服务的离线自动化测试
 ```

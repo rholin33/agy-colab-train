@@ -7,7 +7,7 @@ import tls from 'node:tls';
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 
-export const DEFAULT_ENDPOINT = process.env.COLAB_MCP_URL || 'https://colaboratory.googleapis.com/mcp';
+const DEFAULT_ENDPOINT = process.env.COLAB_MCP_URL || 'https://colaboratory.googleapis.com/mcp';
 
 export const SPECS = {
   gpu_t4: { accelerator: 'T4', shape: 'SHAPE_STANDARD', variant: 'VARIANT_GPU' },
@@ -99,7 +99,7 @@ function isBypassedByNoProxy(hostname) {
 }
 
 /** Resolve proxy URL for targetUrl while bypassing loopback and NO_PROXY entries. */
-export function resolveProxyUrl(targetUrl) {
+function resolveProxyUrl(targetUrl) {
   const u = typeof targetUrl === 'string' ? new URL(targetUrl) : targetUrl;
   if (isBypassedByNoProxy(u.hostname)) return null;
 
@@ -158,7 +158,7 @@ function openTunnelSocket(proxyUrl, targetHost, targetPort, timeoutMs) {
 }
 
 /** Zero-dependency HTTP/HTTPS client with proxy CONNECT tunnel, timeout, and optional disk streaming. */
-export async function httpRequest(targetUrl, options = {}) {
+async function httpRequest(targetUrl, options = {}) {
   const {
     method = 'GET',
     headers = {},
@@ -187,32 +187,31 @@ export async function httpRequest(targetUrl, options = {}) {
       reject(err);
     };
 
-    const reqOpts = (() => {
-      if (proxyUrl && !isHttps) {
-        const pUrl = new URL(proxyUrl);
-        return {
-          protocol: pUrl.protocol,
-          hostname: pUrl.hostname,
-          port: Number(pUrl.port) || (pUrl.protocol === 'https:' ? 443 : 80),
-          method,
-          path: u.toString(),
-          headers: { Host: u.host, ...headers },
-          agent: false,
-        };
-      }
-      if (proxyUrl && isHttps) {
-        return {
-          protocol: 'https:',
-          hostname: u.hostname,
-          port: targetPort,
-          method,
-          path: `${u.pathname}${u.search}`,
-          headers,
-          agent: false,
-          createConnection: () => tls.connect({ socket: tunnelSocket, servername: u.hostname }),
-        };
-      }
-      return {
+    let reqOpts;
+    if (proxyUrl && !isHttps) {
+      const pUrl = new URL(proxyUrl);
+      reqOpts = {
+        protocol: pUrl.protocol,
+        hostname: pUrl.hostname,
+        port: Number(pUrl.port) || (pUrl.protocol === 'https:' ? 443 : 80),
+        method,
+        path: u.toString(),
+        headers: { Host: u.host, ...headers },
+        agent: false,
+      };
+    } else if (proxyUrl && isHttps) {
+      reqOpts = {
+        protocol: 'https:',
+        hostname: u.hostname,
+        port: targetPort,
+        method,
+        path: `${u.pathname}${u.search}`,
+        headers,
+        agent: false,
+        createConnection: () => tls.connect({ socket: tunnelSocket, servername: u.hostname }),
+      };
+    } else {
+      reqOpts = {
         protocol: u.protocol,
         hostname: u.hostname,
         port: targetPort,
@@ -220,7 +219,7 @@ export async function httpRequest(targetUrl, options = {}) {
         path: `${u.pathname}${u.search}`,
         headers,
       };
-    })();
+    }
 
     const transport = reqOpts.protocol === 'https:' ? https : http;
     const req = transport.request(reqOpts, (res) => {
@@ -289,13 +288,13 @@ export async function httpRequest(targetUrl, options = {}) {
 
 const tokenCache = new Map();
 
-export function clearTokenCache(cloudSdkConfig) {
+function clearTokenCache(cloudSdkConfig) {
   if (cloudSdkConfig) tokenCache.delete(cloudSdkConfig);
   else tokenCache.clear();
 }
 
 /** Retrieve OAuth access token via ADC or manual override, with 45-min memory cache. */
-export function getAccessToken({ gcloudCmd, cloudSdkConfig, manualToken } = {}) {
+function getAccessToken({ gcloudCmd, cloudSdkConfig, manualToken } = {}) {
   if (manualToken) return manualToken;
   const cacheKey = cloudSdkConfig || '__default__';
   const hit = tokenCache.get(cacheKey);
@@ -330,7 +329,7 @@ export function getAccessToken({ gcloudCmd, cloudSdkConfig, manualToken } = {}) 
   return out;
 }
 
-export function normalizeRemoteRelPath(remotePath) {
+function normalizeRemoteRelPath(remotePath) {
   let p = String(remotePath || '').replace(/\\/g, '/').trim();
   if (!p) throw new Error(`invalid remotePath: ${remotePath}`);
   const segments = p.split('/').filter(Boolean);
@@ -342,6 +341,12 @@ export function normalizeRemoteRelPath(remotePath) {
     p = `content/${p}`;
   }
   return p;
+}
+
+export function normalizeRuntimeName(runtime) {
+  if (!runtime) return '';
+  const r = String(runtime).trim();
+  return r.startsWith('runtimes/') ? r : `runtimes/${r}`;
 }
 
 export const pickRuntime = (text) => (String(text || '').match(/runtimes\/[A-Za-z0-9._-]+/) || [])[0] || null;
@@ -457,8 +462,15 @@ export function createColabClient(opts = {}) {
     }
   }
 
+  const encodeRel = (rel) => rel.split('/').map(encodeURIComponent).join('/');
+  const jupyterHeaders = (conn, isJson = false) => ({
+    ...(isJson ? { 'content-type': 'application/json' } : {}),
+    'X-Colab-Runtime-Proxy-Token': conn.token,
+    Authorization: `token ${conn.token}`,
+  });
+
   async function getConnectionInfo(runtimeName) {
-    const name = runtimeName.startsWith('runtimes/') ? runtimeName : `runtimes/${runtimeName}`;
+    const name = normalizeRuntimeName(runtimeName);
     const r = await callTool('get_runtime', { name });
     const ci = r.structured?.connectionInfo;
     if (!ci?.url || !ci?.token) {
@@ -473,14 +485,10 @@ export function createColabClient(opts = {}) {
     let cur = '';
     for (const part of parts) {
       cur = cur ? `${cur}/${part}` : part;
-      const apiUrl = `${conn.url}/api/contents/${cur.split('/').map(encodeURIComponent).join('/')}`;
+      const apiUrl = `${conn.url}/api/contents/${encodeRel(cur)}`;
       const res = await httpRequest(apiUrl, {
         method: 'PUT',
-        headers: {
-          'content-type': 'application/json',
-          'X-Colab-Runtime-Proxy-Token': conn.token,
-          Authorization: `token ${conn.token}`,
-        },
+        headers: jupyterHeaders(conn, true),
         body: JSON.stringify({ type: 'directory' }),
         timeoutMs: 30_000,
       });
@@ -520,12 +528,8 @@ export function createColabClient(opts = {}) {
     const conn = await getConnectionInfo(runtimeName);
     await ensureRemoteDir(conn, path.posix.dirname(rel));
 
-    const apiUrl = `${conn.url}/api/contents/${rel.split('/').map(encodeURIComponent).join('/')}`;
-    const hdrs = {
-      'content-type': 'application/json',
-      'X-Colab-Runtime-Proxy-Token': conn.token,
-      Authorization: `token ${conn.token}`,
-    };
+    const apiUrl = `${conn.url}/api/contents/${encodeRel(rel)}`;
+    const hdrs = jupyterHeaders(conn, true);
 
     const CHUNK_BYTES = 4 * 1024 * 1024;
     if (stat.size <= CHUNK_BYTES) {
@@ -570,11 +574,8 @@ export function createColabClient(opts = {}) {
     const abs = path.resolve(localPath);
     fs.mkdirSync(path.dirname(abs), { recursive: true });
     const conn = await getConnectionInfo(runtimeName);
-    const hdrs = {
-      'X-Colab-Runtime-Proxy-Token': conn.token,
-      Authorization: `token ${conn.token}`,
-    };
-    const enc = rel.split('/').map(encodeURIComponent).join('/');
+    const hdrs = jupyterHeaders(conn);
+    const enc = encodeRel(rel);
     const filesRes = await httpRequest(`${conn.url}/files/${enc}`, {
       method: 'GET',
       headers: hdrs,
