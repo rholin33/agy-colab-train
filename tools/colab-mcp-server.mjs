@@ -1,0 +1,424 @@
+#!/usr/bin/env node
+// colab-mcp-server.mjs -- Minimal single-account stdio MCP server for Colab training.
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { randomUUID } from 'node:crypto';
+import {
+  SPECS,
+  createColabClient,
+  findGcloud,
+  isTransientOrTimeoutError,
+  pickRuntime,
+  pickSession,
+} from './colab_client.mjs';
+
+const GCLOUD = findGcloud(process.env.GCLOUD_CMD);
+const STATE_DIR =
+  process.env.COLAB_STATE_DIR ||
+  (process.env.CLOUDSDK_CONFIG ? path.join(process.env.CLOUDSDK_CONFIG, '.colab-train-mcp') : path.join(os.homedir(), '.colab-train-mcp'));
+const STATE = path.join(STATE_DIR, 'state.json');
+const REATTACH_DELAY_MS = Math.max(0, Number(process.env.COLAB_REATTACH_DELAY_MS ?? '3000'));
+const RUNTIME_TTL_MS = 25 * 60 * 1000;
+
+const quotaProject = () => process.env.COLAB_PROJECT || '';
+
+const client = createColabClient({
+  endpoint: process.env.COLAB_MCP_URL,
+  quotaProject: quotaProject(),
+  gcloudCmd: GCLOUD,
+  cloudSdkConfig: process.env.CLOUDSDK_CONFIG,
+  manualToken: process.env.COLAB_TOKEN,
+});
+
+function loadState() {
+  try {
+    return JSON.parse(fs.readFileSync(STATE, 'utf8'));
+  } catch {
+    return {};
+  }
+}
+
+function saveState(s) {
+  fs.mkdirSync(STATE_DIR, { recursive: true });
+  const tmp = `${STATE}.tmp-${process.pid}-${randomUUID().slice(0, 8)}`;
+  fs.writeFileSync(tmp, JSON.stringify(s, null, 2));
+  fs.renameSync(tmp, STATE);
+}
+
+function forgetRuntime(targetName) {
+  const s = loadState();
+  if (targetName && s.runtime && s.runtime !== targetName) return;
+  delete s.runtime;
+  delete s.spec;
+  delete s.at;
+  saveState(s);
+}
+
+function normalizeRuntimeName(runtime) {
+  if (!runtime) return '';
+  const r = String(runtime).trim();
+  return r.startsWith('runtimes/') ? r : `runtimes/${r}`;
+}
+
+async function isRuntimeAlive(runtimeName) {
+  try {
+    const r = await client.callTool('get_runtime', { name: runtimeName });
+    if (r.isError) return false;
+    return Boolean(pickRuntime(r.text) || r.structured?.name || r.structured?.connectionInfo?.url);
+  } catch {
+    return false;
+  }
+}
+
+async function ensureManagedRuntime(spec = 'gpu_t4') {
+  if (!SPECS[spec]) {
+    throw new Error(`unknown spec '${spec}'; valid options: ${Object.keys(SPECS).join(', ')}`);
+  }
+  const st = loadState();
+  let previousRuntime;
+  if (st.runtime && Date.now() - (st.at || 0) < RUNTIME_TTL_MS) {
+    if (st.spec === spec) {
+      if (await isRuntimeAlive(st.runtime)) {
+        return { ok: true, runtime: st.runtime, spec, reused: true };
+      }
+      forgetRuntime(st.runtime);
+    } else {
+      previousRuntime = st.runtime;
+    }
+  }
+
+  const rt = await client.callTool('create_runtime', {
+    requestId: randomUUID(),
+    runtime: { runtimeSpec: SPECS[spec] },
+  });
+  const runtime = pickRuntime(rt.text) || rt.structured?.name || null;
+  if (!runtime) return { ok: false, stage: 'create_runtime', detail: rt.text.slice(0, 500) };
+
+  saveState({ runtime, spec, at: Date.now() });
+  return {
+    ok: true,
+    runtime,
+    spec,
+    reused: false,
+    ...(previousRuntime ? { previousRuntime } : {}),
+  };
+}
+
+function resolveRuntimeArg(runtime) {
+  if (runtime) return normalizeRuntimeName(runtime);
+  const st = loadState();
+  if (st.runtime && Date.now() - (st.at || 0) < RUNTIME_TTL_MS) return st.runtime;
+  throw new Error('no active kept runtime; call colab_ensure_runtime or pass runtime explicitly');
+}
+
+const tools = {
+  colab_specs: {
+    title: 'Available runtimes',
+    description: 'List Colab runtime specs and whether this account is eligible (T4/L4/A100/H100/CPU/TPU).',
+    inputSchema: { type: 'object', properties: {} },
+    handler: async () => {
+      const r = await client.callTool('list_runtime_specs', {});
+      return r.structured || r.text;
+    },
+  },
+
+  colab_ensure_runtime: {
+    title: 'Create or reuse a kept runtime',
+    description:
+      'Create a Colab runtime for the requested spec (or reuse the active kept runtime of the same spec after checking liveness). Remember to call colab_delete when finished.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        spec: {
+          type: 'string',
+          enum: Object.keys(SPECS),
+          description: 'gpu_t4 / gpu_t4_highmem / gpu_l4 / gpu_a100 / gpu_h100 / cpu (default gpu_t4)',
+        },
+      },
+    },
+    handler: async ({ spec = 'gpu_t4' } = {}) => ensureManagedRuntime(spec),
+  },
+
+  colab_exec: {
+    title: 'Run Python on Colab',
+    description:
+      'Run Python code on Colab with automatic executionId reattach on transient/600s timeouts. Cleans up session (and runtime when keep=false) in finally.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        code: { type: 'string', description: 'Python code to execute' },
+        spec: { type: 'string', enum: Object.keys(SPECS), description: 'Runtime spec (default gpu_t4)' },
+        keep: { type: 'boolean', description: 'Keep runtime alive for subsequent upload/exec/download (default false)' },
+        runtime: { type: 'string', description: 'Optional existing runtime name (runtimes/...)' },
+        executionId: { type: 'string', description: 'Optional stable executionId to attach/reattach' },
+        maxReattach: { type: 'integer', description: 'Max reattach attempts on transient/timeout errors (0..36, default 6)' },
+      },
+      required: ['code'],
+    },
+    handler: async ({ code, spec = 'gpu_t4', keep = false, runtime: explicitRuntime, executionId, maxReattach = 6 }) => {
+      let targetRuntime = normalizeRuntimeName(explicitRuntime);
+      let reused = Boolean(targetRuntime);
+      if (!targetRuntime) {
+        const ensured = await ensureManagedRuntime(spec);
+        if (!ensured.ok) return ensured;
+        targetRuntime = ensured.runtime;
+        reused = ensured.reused;
+      }
+
+      const ownedByState = targetRuntime === loadState().runtime;
+      const shouldDeleteRuntime = !keep && (!explicitRuntime || ownedByState);
+      const retries = Math.min(36, Math.max(0, Number.isFinite(Number(maxReattach)) ? Math.trunc(Number(maxReattach)) : 6));
+      const execId = executionId || randomUUID();
+      let session = null;
+
+      try {
+        const ses = await client.callTool('create_session', { parent: targetRuntime });
+        session = pickSession(ses.text) || ses.structured?.name || null;
+        if (!session) return { ok: false, stage: 'create_session', runtime: targetRuntime, detail: ses.text.slice(0, 500) };
+
+        let execRes = null;
+        let reattachedCount = 0;
+        for (let attempt = 0; attempt <= retries; attempt++) {
+          try {
+            execRes = await client.callTool('execute_code', { session, executionId: execId, code });
+            break;
+          } catch (err) {
+            if (attempt < retries && isTransientOrTimeoutError(err.message)) {
+              reattachedCount += 1;
+              if (REATTACH_DELAY_MS > 0) await new Promise((r) => setTimeout(r, REATTACH_DELAY_MS));
+              continue;
+            }
+            throw err;
+          }
+        }
+
+        const p = execRes?.structured || {};
+        return {
+          ok: !p.executionError && !execRes?.isError,
+          reused,
+          runtime: targetRuntime,
+          session,
+          executionId: execId,
+          reattachedCount,
+          stdout: p.stdout ?? execRes?.text ?? '',
+          stderr: p.stderr ?? '',
+          result: p.result ?? null,
+          error: p.executionError ?? null,
+          truncated: !!p.outputTruncated,
+        };
+      } finally {
+        if (session) {
+          await client.callTool('delete_session', { name: session }).catch(() => {});
+        }
+        if (shouldDeleteRuntime && targetRuntime) {
+          await client.callTool('delete_runtime', { name: targetRuntime }).catch(() => {});
+          forgetRuntime(targetRuntime);
+        }
+      }
+    },
+  },
+
+  colab_run_script: {
+    title: 'Run a local Python script on Colab',
+    description:
+      'Read a local .py training script, optionally inject environment variables, and run it on Colab with reattach support.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: 'Absolute or relative path to local .py script' },
+        spec: { type: 'string', enum: Object.keys(SPECS) },
+        keep: { type: 'boolean' },
+        runtime: { type: 'string' },
+        env: { type: 'object', additionalProperties: { type: 'string' }, description: 'Optional env vars injected into os.environ' },
+        maxReattach: { type: 'integer' },
+      },
+      required: ['path'],
+    },
+    handler: async ({ path: p, spec = 'gpu_t4', keep = false, runtime, env, maxReattach = 6 }) => {
+      const file = path.isAbsolute(p) ? p : path.resolve(p);
+      if (!fs.existsSync(file)) return { ok: false, error: `script not found: ${file}` };
+      let code = fs.readFileSync(file, 'utf8');
+      if (env && typeof env === 'object' && Object.keys(env).length > 0) {
+        const prefix =
+          'import os\n' +
+          Object.entries(env)
+            .map(([k, v]) => `os.environ[${JSON.stringify(String(k))}] = ${JSON.stringify(String(v))}`)
+            .join('\n') +
+          '\n';
+        code = prefix + code;
+      }
+      return tools.colab_exec.handler({ code, spec, keep, runtime, maxReattach });
+    },
+  },
+
+  colab_upload: {
+    title: 'Upload a local file to Colab runtime',
+    description: 'Stream a local file (dataset, script, weights) into /content/<remotePath> on a kept runtime.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        localPath: { type: 'string', description: 'Local file path' },
+        remotePath: { type: 'string', description: 'Destination path relative to /content (e.g. train/train.py)' },
+        runtime: { type: 'string', description: 'Optional runtime name; defaults to active kept runtime' },
+      },
+      required: ['localPath', 'remotePath'],
+    },
+    handler: async ({ localPath, remotePath, runtime }) => {
+      const rt = resolveRuntimeArg(runtime);
+      return client.uploadFile(rt, localPath, remotePath);
+    },
+  },
+
+  colab_download: {
+    title: 'Download a file from Colab runtime',
+    description: 'Stream a training artifact (checkpoint, weights, logs) from /content/<remotePath> to localPath.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        remotePath: { type: 'string', description: 'Source path relative to /content (e.g. runs/ckpt.pt)' },
+        localPath: { type: 'string', description: 'Destination local file path' },
+        runtime: { type: 'string', description: 'Optional runtime name; defaults to active kept runtime' },
+      },
+      required: ['remotePath', 'localPath'],
+    },
+    handler: async ({ remotePath, localPath, runtime }) => {
+      const rt = resolveRuntimeArg(runtime);
+      return client.downloadFile(rt, remotePath, localPath);
+    },
+  },
+
+  colab_list: {
+    title: 'List runtimes',
+    description: 'List active Colab runtimes on this account along with locally cached kept runtime state.',
+    inputSchema: { type: 'object', properties: {} },
+    handler: async () => {
+      const r = await client.callTool('list_runtimes', {});
+      const remote = r.structured || r.text;
+      const st = loadState();
+      if (typeof remote === 'object' && remote !== null) {
+        return { ...remote, cachedRuntime: st.runtime || null, cachedSpec: st.spec || null };
+      }
+      return { text: remote, cachedRuntime: st.runtime || null, cachedSpec: st.spec || null };
+    },
+  },
+
+  colab_delete: {
+    title: 'Delete a runtime',
+    description: 'Delete a runtime by name (defaults to the active kept runtime in state.json).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        runtime: { type: 'string', description: 'Runtime name to delete; omit to delete current kept runtime' },
+      },
+    },
+    handler: async ({ runtime } = {}) => {
+      const target = runtime ? normalizeRuntimeName(runtime) : loadState().runtime;
+      if (!target) return { ok: false, error: 'no runtime specified and no kept runtime cached' };
+      const r = await client.callTool('delete_runtime', { name: target });
+      if (!r.isError) forgetRuntime(target);
+      return { ok: !r.isError, runtime: target, detail: r.text || 'deleted' };
+    },
+  },
+};
+
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\n');
+
+async function handleMessage(msg) {
+  if (msg.method === 'initialize') {
+    send({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: {
+        protocolVersion: msg.params?.protocolVersion || '2025-06-18',
+        capabilities: { tools: {} },
+        serverInfo: { name: 'colab-train', version: '1.0.0' },
+      },
+    });
+    return;
+  }
+  if (msg.method === 'notifications/initialized') return;
+
+  if (msg.method === 'tools/list') {
+    send({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: {
+        tools: Object.entries(tools).map(([name, t]) => ({
+          name,
+          title: t.title,
+          description: t.description,
+          inputSchema: t.inputSchema,
+        })),
+      },
+    });
+    return;
+  }
+
+  if (msg.method === 'tools/call') {
+    const t = tools[msg.params?.name];
+    if (!t) {
+      send({
+        jsonrpc: '2.0',
+        id: msg.id,
+        result: { content: [{ type: 'text', text: `unknown tool: ${msg.params?.name}` }], isError: true },
+      });
+      return;
+    }
+    try {
+      const out = await t.handler(msg.params?.arguments || {});
+      send({
+        jsonrpc: '2.0',
+        id: msg.id,
+        result: {
+          content: [{ type: 'text', text: typeof out === 'string' ? out : JSON.stringify(out, null, 2) }],
+          structuredContent: typeof out === 'object' ? out : undefined,
+        },
+      });
+    } catch (e) {
+      send({
+        jsonrpc: '2.0',
+        id: msg.id,
+        result: { content: [{ type: 'text', text: `failed: ${e.message}` }], isError: true },
+      });
+    }
+    return;
+  }
+
+  if (msg.id !== undefined) {
+    send({ jsonrpc: '2.0', id: msg.id, error: { code: -32601, message: `unsupported ${msg.method}` } });
+  }
+}
+
+let rawBuf = Buffer.alloc(0);
+let pendingChain = Promise.resolve();
+
+process.stdin.on('data', (chunk) => {
+  rawBuf = Buffer.concat([rawBuf, Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)]);
+  let nl;
+  while ((nl = rawBuf.indexOf(0x0a)) >= 0) {
+    const lineBuf = rawBuf.subarray(0, nl);
+    rawBuf = rawBuf.subarray(nl + 1);
+    const line = lineBuf.toString('utf8').trim();
+    if (!line) continue;
+    let msg;
+    try {
+      msg = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    pendingChain = pendingChain.then(() => handleMessage(msg)).catch((err) => {
+      process.stderr.write(`colab-train dispatch error: ${err.message}\n`);
+    });
+  }
+});
+
+for (const sig of ['SIGINT', 'SIGTERM']) {
+  process.on(sig, () => {
+    pendingChain.finally(() => process.exit(0));
+  });
+}
+
+process.stderr.write(
+  `colab-train MCP ready (gcloud=${GCLOUD}, project=${quotaProject() || '(COLAB_PROJECT not set)'}, stateDir=${STATE_DIR})\n`
+);

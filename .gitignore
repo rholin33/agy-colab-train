@@ -1,0 +1,8 @@
+mcp_config.json
+state.json
+.colab-train-mcp/
+*.tmp-*
+*.part-*
+node_modules/
+.DS_Store
+Thumbs.db

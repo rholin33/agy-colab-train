@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "colab_train": {
+      "command": "<NODE_EXE_PATH>",
+      "args": [
+        "<PLUGIN_TOOLS_DIR>/colab-mcp-server.mjs"
+      ],
+      "env": {
+        "COLAB_PROJECT": "<YOUR_GCP_PROJECT_ID>",
+        "GCLOUD_CMD": "<GCLOUD_CMD_PATH>"
+      }
+    }
+  }
+}
