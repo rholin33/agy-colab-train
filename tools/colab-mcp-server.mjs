@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { fileURLToPath } from 'node:url';
 import {
   SPECS,
   createColabClient,
@@ -22,6 +23,7 @@ const STATE = path.join(STATE_DIR, 'state.json');
 const REATTACH_DELAY_MS = Math.max(0, Number(process.env.COLAB_REATTACH_DELAY_MS ?? '3000'));
 const RUNTIME_TTL_MS = 25 * 60 * 1000;
 const QUOTA_PROJECT = process.env.COLAB_PROJECT || '';
+const HELPER_PATH = path.join(path.dirname(fileURLToPath(import.meta.url)), 'colab_drive_helper.py');
 
 const client = createColabClient({
   endpoint: process.env.COLAB_MCP_URL,
@@ -168,6 +170,124 @@ function resolveRuntimeArg(runtime) {
   throw new Error('no active kept runtime; call colab_ensure_runtime or pass runtime explicitly');
 }
 
+function scrubToken(text, token) {
+  const s = String(text || '');
+  return token ? s.split(token).join('[REDACTED]') : s;
+}
+
+function validateDrivePath(raw, field) {
+  if (typeof raw !== 'string') throw new Error(`${field} must be a non-empty string`);
+  let s = raw.trim().replace(/^\/+|\/+$/g, '');
+  const low = s.toLowerCase();
+  if (low === 'my drive' || low === 'mydrive') s = '';
+  else if (low.startsWith('my drive/')) s = s.slice(9).replace(/^\/+/, '');
+  else if (low.startsWith('mydrive/')) s = s.slice(8).replace(/^\/+/, '');
+  const segs = s.split('/');
+  if (!s || segs.some((p) => !p || p === '.' || p === '..')) {
+    throw new Error(`invalid ${field}: ${raw}`);
+  }
+}
+
+function validateRemotePath(raw, field) {
+  if (typeof raw !== 'string') throw new Error(`${field} must be a non-empty string`);
+  const s = raw.trim().replace(/\\/g, '/');
+  const segs = s.split('/').filter(Boolean);
+  if (!s || segs.length === 0 || segs.some((p) => p === '.' || p === '..')) {
+    throw new Error(`invalid ${field}: ${raw}`);
+  }
+}
+
+function validateDriveOptions({ drivePull, drivePush, saveScriptToDrive }) {
+  if (saveScriptToDrive !== undefined) validateDrivePath(saveScriptToDrive, 'saveScriptToDrive');
+  for (const [key, list, first, second] of [
+    ['drivePull', drivePull, ['drivePath', validateDrivePath], ['remotePath', validateRemotePath]],
+    ['drivePush', drivePush, ['remotePath', validateRemotePath], ['drivePath', validateDrivePath]],
+  ]) {
+    if (list === undefined) continue;
+    if (!Array.isArray(list)) throw new Error(`${key} must be an array`);
+    for (const item of list) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) {
+        throw new Error(`${key} items must be objects`);
+      }
+      first[1](item[first[0]], `${key}[].${first[0]}`);
+      second[1](item[second[0]], `${key}[].${second[0]}`);
+    }
+  }
+}
+
+let cachedHelperB64 = null;
+function buildDriveExecCode(payload) {
+  if (!cachedHelperB64) {
+    cachedHelperB64 = Buffer.from(fs.readFileSync(HELPER_PATH, 'utf8'), 'utf8').toString('base64');
+  }
+  const payloadB64 = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64');
+  return [
+    'def _colab_drive_entry():',
+    '    import base64 as _b64, json as _json',
+    '    _ns = {}',
+    `    _code = _b64.b64decode(${JSON.stringify(cachedHelperB64)}).decode("utf-8")`,
+    `    _payload = _json.loads(_b64.b64decode(${JSON.stringify(payloadB64)}).decode("utf-8"))`,
+    '    try:',
+    '        exec(compile(_code, "colab_drive_helper.py", "exec"), _ns, _ns)',
+    '        _ns["run_and_print"](_payload)',
+    '    finally:',
+    '        if isinstance(_payload, dict):',
+    '            _payload.pop("token", None)',
+    '        _ns.clear()',
+    '        del _payload, _ns, _code',
+    'try:',
+    '    _colab_drive_entry()',
+    'finally:',
+    '    del _colab_drive_entry',
+  ].join('\n');
+}
+
+function parseDriveResult(stdout) {
+  const lines = String(stdout || '').split(/\r?\n/);
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i].trim();
+    if (line.startsWith('__COLAB_DRIVE_RESULT__:')) {
+      return JSON.parse(line.slice('__COLAB_DRIVE_RESULT__:'.length));
+    }
+  }
+  return null;
+}
+
+async function executeWithReattach(session, execId, code, retries) {
+  let reattachedCount = 0;
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    try {
+      const execRes = await client.callTool('execute_code', { session, executionId: execId, code });
+      return { execRes, reattachedCount };
+    } catch (err) {
+      if (attempt < retries && isTransientOrTimeoutError(err.message)) {
+        reattachedCount += 1;
+        if (REATTACH_DELAY_MS > 0) await new Promise((r) => setTimeout(r, REATTACH_DELAY_MS));
+        continue;
+      }
+      throw err;
+    }
+  }
+}
+
+async function runDriveStep(session, retries, payload) {
+  const token = payload.token;
+  const code = buildDriveExecCode(payload);
+  const { execRes } = await executeWithReattach(session, randomUUID(), code, retries);
+  const pRes = execRes?.structured || {};
+  const stdout = pRes.stdout ?? execRes?.text ?? '';
+  const stderr = pRes.stderr ?? '';
+  if (pRes.executionError || execRes?.isError) {
+    const rawMsg = pRes.executionError?.evalue || pRes.executionError?.message || stderr || stdout || 'Drive helper failed';
+    throw new Error(scrubToken(String(rawMsg), token));
+  }
+  const parsed = parseDriveResult(stdout);
+  if (!parsed || !parsed.ok) {
+    throw new Error(scrubToken(`Drive helper returned invalid result: ${stdout.slice(0, 300)}`, token));
+  }
+  return parsed;
+}
+
 const tools = {
   colab_specs: {
     title: 'Available runtimes',
@@ -199,7 +319,7 @@ const tools = {
   colab_run_script: {
     title: 'Run a local Python script on Colab',
     description:
-      'Read a local .py script, optionally inject environment variables, and run it on Colab with automatic executionId reattach on transient/600s timeouts. Cleans up session (and runtime when keep=false) in finally.',
+      'Read a local .py script, optionally inject environment variables and sync datasets/scripts/artifacts with Google Drive, and run on Colab with automatic executionId reattach. Cleans up session (and runtime when keep=false) in finally.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -210,13 +330,60 @@ const tools = {
         env: { type: 'object', additionalProperties: { type: 'string' }, description: 'Optional env vars injected into os.environ' },
         executionId: { type: 'string', description: 'Optional stable executionId to attach/reattach' },
         maxReattach: { type: 'integer', description: 'Max reattach attempts on transient/timeout errors (0..36, default 6)' },
+        drivePull: {
+          type: 'array',
+          description: 'Optional list of { drivePath, remotePath } entries pulled recursively from Google Drive before script execution.',
+          items: {
+            type: 'object',
+            properties: {
+              drivePath: { type: 'string', description: 'Source file or folder path in Google Drive' },
+              remotePath: { type: 'string', description: 'Destination path on Colab runtime (relative to /content or absolute)' },
+            },
+            required: ['drivePath', 'remotePath'],
+          },
+        },
+        drivePush: {
+          type: 'array',
+          description: 'Optional list of { remotePath, drivePath } entries pushed recursively to Google Drive after script execution.',
+          items: {
+            type: 'object',
+            properties: {
+              remotePath: { type: 'string', description: 'Source file or folder path on Colab runtime' },
+              drivePath: { type: 'string', description: 'Destination file or folder path in Google Drive' },
+            },
+            required: ['remotePath', 'drivePath'],
+          },
+        },
+        saveScriptToDrive: {
+          type: 'string',
+          description: 'Optional Google Drive destination path (e.g. colab-train/runs/exp1/train.py) to archive the local script before execution.',
+        },
       },
       required: ['path'],
     },
-    handler: async ({ path: p, spec = 'gpu_t4', keep = false, runtime: explicitRuntime, env, executionId, maxReattach = 6 }) => {
+    handler: async ({
+      path: p,
+      spec = 'gpu_t4',
+      keep = false,
+      runtime: explicitRuntime,
+      env,
+      executionId,
+      maxReattach = 6,
+      drivePull,
+      drivePush,
+      saveScriptToDrive,
+    }) => {
+      validateDriveOptions({ drivePull, drivePush, saveScriptToDrive });
       const file = path.isAbsolute(p) ? p : path.resolve(p);
       if (!fs.existsSync(file)) return { ok: false, error: `script not found: ${file}` };
-      const code = injectEnvVars(fs.readFileSync(file, 'utf8'), env);
+      const rawCode = fs.readFileSync(file, 'utf8');
+      const code = injectEnvVars(rawCode, env);
+
+      const pulls = Array.isArray(drivePull) ? drivePull : [];
+      const pushes = Array.isArray(drivePush) ? drivePush : [];
+      const hasSaveScript = Boolean(saveScriptToDrive);
+      const hasPreDrive = hasSaveScript || pulls.length > 0;
+      const hasPostDrive = pushes.length > 0;
 
       let targetRuntime = normalizeRuntimeName(explicitRuntime);
       let reused = Boolean(targetRuntime);
@@ -238,25 +405,56 @@ const tools = {
         session = pickSession(ses.text) || ses.structured?.name || null;
         if (!session) return { ok: false, stage: 'create_session', runtime: targetRuntime, detail: ses.text.slice(0, 500) };
 
-        let execRes = null;
-        let reattachedCount = 0;
-        for (let attempt = 0; attempt <= retries; attempt++) {
+        const driveBases = {
+          ...(process.env.COLAB_DRIVE_API_BASE ? { api_base: process.env.COLAB_DRIVE_API_BASE } : {}),
+          ...(process.env.COLAB_DRIVE_UPLOAD_BASE ? { upload_base: process.env.COLAB_DRIVE_UPLOAD_BASE } : {}),
+        };
+
+        let drivePre = null;
+        if (hasPreDrive) {
+          const preToken = client.getToken(false);
+          drivePre = await runDriveStep(session, retries, {
+            token: preToken,
+            quota_project: QUOTA_PROJECT,
+            ...driveBases,
+            ...(hasSaveScript
+              ? {
+                  save_script: {
+                    drivePath: saveScriptToDrive,
+                    content_b64: Buffer.from(rawCode, 'utf8').toString('base64'),
+                  },
+                }
+              : {}),
+            ...(pulls.length > 0 ? { pulls: pulls.map(({ drivePath, remotePath }) => ({ drivePath, remotePath })) } : {}),
+          });
+        }
+
+        const { execRes, reattachedCount } = await executeWithReattach(session, execId, code, retries);
+        const pRes = execRes?.structured || {};
+        const scriptOk = !pRes.executionError && !execRes?.isError;
+
+        let drivePost = null;
+        let driveError = null;
+        if (hasPostDrive) {
+          const pushToken = client.getToken(true);
           try {
-            execRes = await client.callTool('execute_code', { session, executionId: execId, code });
-            break;
+            drivePost = await runDriveStep(session, retries, {
+              token: pushToken,
+              quota_project: QUOTA_PROJECT,
+              ...driveBases,
+              pushes: pushes.map(({ remotePath, drivePath }) => ({
+                remotePath,
+                drivePath,
+                allowMissing: !scriptOk,
+              })),
+            });
           } catch (err) {
-            if (attempt < retries && isTransientOrTimeoutError(err.message)) {
-              reattachedCount += 1;
-              if (REATTACH_DELAY_MS > 0) await new Promise((r) => setTimeout(r, REATTACH_DELAY_MS));
-              continue;
-            }
-            throw err;
+            driveError = scrubToken(err.message, pushToken);
           }
         }
 
-        const pRes = execRes?.structured || {};
         return {
-          ok: !pRes.executionError && !execRes?.isError,
+          ok: scriptOk && !driveError,
           reused,
           runtime: targetRuntime,
           session,
@@ -267,6 +465,9 @@ const tools = {
           result: pRes.result ?? null,
           error: pRes.executionError ?? null,
           truncated: !!pRes.outputTruncated,
+          ...(drivePre ? { drivePre } : {}),
+          ...(drivePost ? { drivePost } : {}),
+          ...(driveError ? { driveError } : {}),
         };
       } finally {
         if (session) {

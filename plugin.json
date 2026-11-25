@@ -2,12 +2,12 @@
   "name": "colab-train",
   "displayName": "Colab GPU 训练",
   "version": "1.0.0",
-  "description": "极简单账号 Google Colab MCP 插件：支持 T4/L4/A100/H100 探测、脚本执行、断流自动续接（executionId）、流式文件传输与运行时生命周期管理。",
+  "description": "极简单账号 Google Colab MCP 插件：支持 T4/L4/A100/H100 探测、脚本执行、断流自动续接（executionId）、Google Drive 直连数据集/脚本/模型同步、流式文件传输与运行时生命周期管理。",
   "homepage": "https://gitlab.com/jorgescanlon7/agy-colab-train",
   "repository": "https://gitlab.com/jorgescanlon7/agy-colab-train",
   "suggestedPrompts": [
     "查看当前 Colab 账号可用的 GPU 机型与运行中的实例",
-    "把本地训练脚本和数据上传到 Colab GPU 运行，完成后拉回产物并清理实例",
+    "从 Google Drive 拉取数据集到 Colab 运行训练，归档脚本并将模型产物回传至 Drive 后清理实例",
     "清理当前 Colab 中残留的 runtime 实例"
   ],
   "author": {

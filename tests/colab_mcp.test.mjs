@@ -7,10 +7,258 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { createColabClient } from '../tools/colab_client.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, '..');
 const SERVER_PATH = path.join(ROOT, 'tools', 'colab-mcp-server.mjs');
+
+function runPythonCode(code, { cwd, env } = {}) {
+  return new Promise((resolve, reject) => {
+    const child = spawn('python', ['-'], {
+      cwd,
+      env: { ...env, PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8' },
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+    const out = [];
+    const err = [];
+    child.stdout.on('data', (d) => out.push(d));
+    child.stderr.on('data', (d) => err.push(d));
+    child.on('error', reject);
+    child.on('close', (exitCode) => {
+      resolve({
+        code: exitCode ?? 1,
+        stdout: Buffer.concat(out).toString('utf8'),
+        stderr: Buffer.concat(err).toString('utf8'),
+      });
+    });
+    child.stdin.end(code, 'utf8');
+  });
+}
+
+function unescapeDriveQ(raw) {
+  return raw.replace(/\\(.)/g, '$1');
+}
+
+function createMockDriveState() {
+  return {
+    nextId: 1,
+    nextUploadId: 1,
+    nextTime: 1000,
+    pageSizeLimit: 1000,
+    items: new Map(), // id -> { id, parentId, name, mimeType, content: Buffer, modifiedTime, revisions }
+    uploads: new Map(),
+    calls: [],
+    headerViolations: [],
+    saw308: false,
+    sawZeroByteNoRange: false,
+    sawInPlacePatch: false,
+    sawPagination: false,
+    failNextUploadPut: false,
+  };
+}
+
+function putMockDriveItem(drive, { parentId = 'root', name, mimeType = 'application/octet-stream', content = Buffer.alloc(0) }) {
+  const id = `drv-${drive.nextId++}`;
+  const item = {
+    id,
+    parentId,
+    name,
+    mimeType,
+    content: Buffer.isBuffer(content) ? content : Buffer.from(content, 'utf8'),
+    modifiedTime: new Date(1700000000000 + drive.nextTime++ * 1000).toISOString(),
+    revisions: 1,
+  };
+  drive.items.set(id, item);
+  return item;
+}
+
+function findMockDrivePath(drive, drivePath) {
+  let curId = 'root';
+  let item = null;
+  for (const seg of drivePath.split('/').filter(Boolean)) {
+    item = [...drive.items.values()].find((it) => it.parentId === curId && it.name === seg) || null;
+    if (!item) return null;
+    curId = item.id;
+  }
+  return item;
+}
+
+function handleMockDriveRequest(drive, req, res, url, rawBody, origin) {
+  if (!url.pathname.startsWith('/drive/') && !url.pathname.startsWith('/upload/')) {
+    return false;
+  }
+  drive.calls.push(`${req.method} ${url.pathname}`);
+  const auth = req.headers['authorization'] || '';
+  const quota = req.headers['x-goog-user-project'] || '';
+  if (!auth.startsWith('Bearer ') || quota !== 'test-proj') {
+    drive.headerViolations.push({ method: req.method, path: url.pathname, auth: Boolean(auth), quota });
+  }
+
+  if (req.method === 'GET' && url.pathname === '/drive/v3/files') {
+    const q = url.searchParams.get('q') || '';
+    const parentM = q.match(/'((?:\\.|[^'])*)'\s+in\s+parents/);
+    const nameM = q.match(/name\s*=\s*'((?:\\.|[^'])*)'/);
+    const mimeM = q.match(/mimeType\s*=\s*'((?:\\.|[^'])*)'/);
+    const parentId = parentM ? unescapeDriveQ(parentM[1]) : null;
+    const name = nameM ? unescapeDriveQ(nameM[1]) : null;
+    const mime = mimeM ? unescapeDriveQ(mimeM[1]) : null;
+
+    let matches = [...drive.items.values()].filter((it) => {
+      if (parentId && it.parentId !== parentId) return false;
+      if (name !== null && it.name !== name) return false;
+      if (mime !== null && it.mimeType !== mime) return false;
+      return true;
+    });
+    matches.sort((a, b) => b.modifiedTime.localeCompare(a.modifiedTime));
+
+    const reqPageSize = Math.min(Number(url.searchParams.get('pageSize') || 1000), drive.pageSizeLimit);
+    const offset = Number(url.searchParams.get('pageToken') || 0);
+    const page = matches.slice(offset, offset + reqPageSize);
+    const nextOffset = offset + page.length;
+    const nextPageToken = nextOffset < matches.length ? String(nextOffset) : undefined;
+    if (offset > 0 || nextPageToken) drive.sawPagination = true;
+
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(
+      JSON.stringify({
+        ...(nextPageToken ? { nextPageToken } : {}),
+        files: page.map((it) => ({
+          id: it.id,
+          name: it.name,
+          mimeType: it.mimeType,
+          size: String(it.content.length),
+          modifiedTime: it.modifiedTime,
+        })),
+      })
+    );
+    return true;
+  }
+
+  if (req.method === 'POST' && url.pathname === '/drive/v3/files') {
+    const meta = JSON.parse(rawBody.toString('utf8'));
+    const created = putMockDriveItem(drive, {
+      parentId: meta.parents?.[0] || 'root',
+      name: meta.name,
+      mimeType: meta.mimeType || 'application/vnd.google-apps.folder',
+    });
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ id: created.id, name: created.name, mimeType: created.mimeType }));
+    return true;
+  }
+
+  const fileGetM = url.pathname.match(/^\/drive\/v3\/files\/([^/]+)$/);
+  if (req.method === 'GET' && fileGetM) {
+    const item = drive.items.get(decodeURIComponent(fileGetM[1]));
+    if (!item) {
+      res.writeHead(404, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: { code: 404, message: 'not found' } }));
+      return true;
+    }
+    if (url.searchParams.get('alt') === 'media') {
+      res.writeHead(200, { 'content-type': 'application/octet-stream' });
+      res.end(item.content);
+      return true;
+    }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ id: item.id, name: item.name, mimeType: item.mimeType, size: String(item.content.length) }));
+    return true;
+  }
+
+  const uploadInitM = url.pathname.match(/^\/upload\/drive\/v3\/files(?:\/([^/]+))?$/);
+  if (uploadInitM && (req.method === 'POST' || req.method === 'PATCH') && url.searchParams.get('uploadType') === 'resumable') {
+    const meta = JSON.parse(rawBody.toString('utf8'));
+    const expectedLength = Number(req.headers['x-upload-content-length'] ?? '0');
+    const fileId = uploadInitM[1] ? decodeURIComponent(uploadInitM[1]) : null;
+    if (req.method === 'PATCH' && (!fileId || !drive.items.has(fileId))) {
+      res.writeHead(404);
+      res.end('target missing for PATCH');
+      return true;
+    }
+    const uploadId = `up-${drive.nextUploadId++}`;
+    drive.uploads.set(uploadId, {
+      mode: req.method === 'PATCH' ? 'patch' : 'create',
+      fileId,
+      parentId: meta.parents?.[0] || 'root',
+      name: meta.name,
+      mimeType: meta.mimeType || 'application/octet-stream',
+      expectedLength,
+      chunks: [],
+      received: 0,
+    });
+    res.writeHead(200, {
+      'content-type': 'application/json',
+      location: `${origin}/upload/session/${uploadId}`,
+    });
+    res.end('{}');
+    return true;
+  }
+
+  const sessionPutM = url.pathname.match(/^\/upload\/session\/([^/]+)$/);
+  if (sessionPutM && req.method === 'PUT') {
+    if (drive.failNextUploadPut) {
+      drive.failNextUploadPut = false;
+      res.writeHead(403, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: { code: 403, message: 'simulated upload forbidden' } }));
+      return true;
+    }
+    const sess = drive.uploads.get(sessionPutM[1]);
+    if (!sess) {
+      res.writeHead(404);
+      res.end('unknown upload session');
+      return true;
+    }
+    const contentRange = req.headers['content-range'];
+    if (sess.expectedLength === 0) {
+      if (!contentRange && rawBody.length === 0) drive.sawZeroByteNoRange = true;
+      else {
+        res.writeHead(400);
+        res.end(`unexpected Content-Range on 0-byte upload: ${contentRange}`);
+        return true;
+      }
+    } else {
+      const m = String(contentRange || '').match(/^bytes (\d+)-(\d+)\/(\d+)$/);
+      if (!m || Number(m[1]) !== sess.received || Number(m[2]) - Number(m[1]) + 1 !== rawBody.length || Number(m[3]) !== sess.expectedLength) {
+        res.writeHead(400);
+        res.end(`bad Content-Range: ${contentRange}`);
+        return true;
+      }
+      sess.chunks.push(rawBody);
+      sess.received += rawBody.length;
+      if (sess.received < sess.expectedLength) {
+        drive.saw308 = true;
+        res.writeHead(308, { range: `bytes=0-${sess.received - 1}` });
+        res.end();
+        return true;
+      }
+    }
+
+    const finalBuf = Buffer.concat(sess.chunks);
+    let saved;
+    if (sess.mode === 'patch') {
+      drive.sawInPlacePatch = true;
+      saved = drive.items.get(sess.fileId);
+      saved.content = finalBuf;
+      saved.mimeType = sess.mimeType;
+      saved.revisions += 1;
+      saved.modifiedTime = new Date(1700000000000 + drive.nextTime++ * 1000).toISOString();
+    } else {
+      saved = putMockDriveItem(drive, {
+        parentId: sess.parentId,
+        name: sess.name,
+        mimeType: sess.mimeType,
+        content: finalBuf,
+      });
+    }
+    drive.uploads.delete(sessionPutM[1]);
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ id: saved.id, name: saved.name, mimeType: saved.mimeType, size: String(saved.content.length) }));
+    return true;
+  }
+
+  return false;
+}
 
 function startMockColabServer() {
   const state = {
@@ -29,14 +277,23 @@ function startMockColabServer() {
     execThrowAfterCreateSession: false,
     disableFilesDownload: false,
     sseForNextExec: false,
+    execPythonUserScripts: false,
+    contentRoot: null,
+    drive: createMockDriveState(),
   };
 
   const server = http.createServer((req, res) => {
     const chunks = [];
     req.on('data', (d) => chunks.push(d));
-    req.on('end', () => {
+    req.on('end', async () => {
       const rawBody = Buffer.concat(chunks);
       const url = new URL(req.url, 'http://127.0.0.1');
+      const addr = server.address();
+      const origin = `http://127.0.0.1:${addr.port}`;
+
+      if (handleMockDriveRequest(state.drive, req, res, url, rawBody, origin)) {
+        return;
+      }
 
       if (url.pathname === '/mcp') {
         if (state.failFirstAuthCount > 0) {
@@ -148,6 +405,56 @@ function startMockColabServer() {
               res.end('internal kernel error');
               return;
             }
+            if (String(args.code || '').includes('_colab_drive_entry')) {
+              const pyRes = await runPythonCode(args.code, {
+                cwd: state.contentRoot || os.tmpdir(),
+                env: {
+                  ...process.env,
+                  ...(state.contentRoot ? { COLAB_DRIVE_CONTENT_ROOT: state.contentRoot } : {}),
+                },
+              });
+              if (pyRes.code !== 0) {
+                sendResult({
+                  content: [{ type: 'text', text: pyRes.stderr || pyRes.stdout }],
+                  structuredContent: {
+                    stdout: pyRes.stdout,
+                    stderr: pyRes.stderr,
+                    executionError: { ename: 'RuntimeError', evalue: pyRes.stderr || `python exit ${pyRes.code}` },
+                  },
+                  isError: true,
+                });
+                return;
+              }
+              sendResult({
+                content: [{ type: 'text', text: pyRes.stdout }],
+                structuredContent: { stdout: pyRes.stdout, stderr: pyRes.stderr, result: null },
+              });
+              return;
+            }
+            if (state.execPythonUserScripts) {
+              const cleanEnv = { ...process.env };
+              delete cleanEnv.COLAB_TOKEN;
+              const pyRes = await runPythonCode(args.code, {
+                cwd: state.contentRoot || os.tmpdir(),
+                env: cleanEnv,
+              });
+              if (pyRes.code !== 0) {
+                sendResult({
+                  content: [{ type: 'text', text: pyRes.stderr || pyRes.stdout }],
+                  structuredContent: {
+                    stdout: pyRes.stdout,
+                    stderr: pyRes.stderr,
+                    executionError: { ename: 'RuntimeError', evalue: pyRes.stderr || `python exit ${pyRes.code}` },
+                  },
+                });
+                return;
+              }
+              sendResult({
+                content: [{ type: 'text', text: pyRes.stdout }],
+                structuredContent: { stdout: pyRes.stdout, stderr: pyRes.stderr, result: 'ok' },
+              });
+              return;
+            }
             sendResult({
               content: [{ type: 'text', text: `ran:${args.code}` }],
               structuredContent: { stdout: `ran:${args.code}`, stderr: '', result: 'ok' },
@@ -216,16 +523,20 @@ function startMockColabServer() {
   return new Promise((resolve) => {
     server.listen(0, '127.0.0.1', () => {
       const addr = server.address();
+      const origin = `http://127.0.0.1:${addr.port}`;
       resolve({
         state,
-        url: `http://127.0.0.1:${addr.port}/mcp`,
+        origin,
+        url: `${origin}/mcp`,
+        driveApiBase: `${origin}/drive/v3`,
+        driveUploadBase: `${origin}/upload/drive/v3`,
         close: () => new Promise((r) => server.close(r)),
       });
     });
   });
 }
 
-function startMcpProcess(mcpUrl, stateDir) {
+function startMcpProcess(mcpUrl, stateDir, extraEnv = {}) {
   const child = spawn(process.execPath, [SERVER_PATH], {
     stdio: ['pipe', 'pipe', 'pipe'],
     env: {
@@ -235,6 +546,7 @@ function startMcpProcess(mcpUrl, stateDir) {
       COLAB_TOKEN: 'mock-adc-token',
       COLAB_STATE_DIR: stateDir,
       COLAB_REATTACH_DELAY_MS: '10',
+      ...extraEnv,
     },
   });
 
@@ -297,7 +609,10 @@ test('agy-colab-train MCP server full offline suite', async (t) => {
   const mock = await startMockColabServer();
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'colab-train-test-'));
   const stateDir = path.join(tmpDir, 'state');
-  const mcp = startMcpProcess(mock.url, stateDir);
+  const mcp = startMcpProcess(mock.url, stateDir, {
+    COLAB_DRIVE_API_BASE: mock.driveApiBase,
+    COLAB_DRIVE_UPLOAD_BASE: mock.driveUploadBase,
+  });
 
   t.after(async () => {
     await mcp.close();
@@ -305,7 +620,7 @@ test('agy-colab-train MCP server full offline suite', async (t) => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  await t.test('1. initialize & tools/list expose exactly 7 training tools', async () => {
+  await t.test('1. initialize & tools/list expose exactly 7 training tools with Drive params on colab_run_script', async () => {
     const init = await mcp.rpc('initialize', { protocolVersion: '2025-06-18' });
     assert.equal(init.result.serverInfo.name, 'colab-train');
     const list = await mcp.rpc('tools/list');
@@ -319,6 +634,10 @@ test('agy-colab-train MCP server full offline suite', async (t) => {
       'colab_specs',
       'colab_upload',
     ]);
+    const runTool = list.result.tools.find((x) => x.name === 'colab_run_script');
+    assert.ok(runTool.inputSchema.properties.drivePull);
+    assert.ok(runTool.inputSchema.properties.drivePush);
+    assert.ok(runTool.inputSchema.properties.saveScriptToDrive);
   });
 
   await t.test('2. handles split multi-byte UTF-8 JSON-RPC chunks cleanly', async () => {
@@ -492,5 +811,290 @@ test('agy-colab-train MCP server full offline suite', async (t) => {
     const listAfter = await mcp.callTool('colab_list', {});
     assert.equal(listAfter.structuredContent.runtimes.length, 0);
     assert.equal(listAfter.structuredContent.cachedRuntime, null);
+  });
+
+  await t.test('9. colab_client.getToken(true) force-refreshes cached ADC token', async () => {
+    const counterFile = path.join(tmpDir, 'tok-counter.txt');
+    fs.writeFileSync(counterFile, '0', 'utf8');
+    const tokScript = path.join(tmpDir, 'mock_gcloud.py');
+    fs.writeFileSync(
+      tokScript,
+      [
+        'import pathlib, sys',
+        `p = pathlib.Path(${JSON.stringify(counterFile)})`,
+        'n = int(p.read_text()) + 1',
+        'p.write_text(str(n))',
+        'print(f"adc-tok-{n}")',
+      ].join('\n'),
+      'utf8'
+    );
+    const fakeGcloud =
+      process.platform === 'win32' ? path.join(tmpDir, 'gcloud.cmd') : path.join(tmpDir, 'gcloud');
+    if (process.platform === 'win32') {
+      fs.writeFileSync(fakeGcloud, `@echo off\r\npython "${tokScript}"\r\n`, 'utf8');
+    } else {
+      fs.writeFileSync(fakeGcloud, `#!/usr/bin/env sh\npython3 "${tokScript}"\n`, 'utf8');
+      fs.chmodSync(fakeGcloud, 0o755);
+    }
+
+    const tokClient = createColabClient({ gcloudCmd: fakeGcloud, cloudSdkConfig: path.join(tmpDir, 'cfg-refresh') });
+    assert.equal(tokClient.getToken(false), 'adc-tok-1');
+    assert.equal(tokClient.getToken(false), 'adc-tok-1');
+    assert.equal(tokClient.getToken(true), 'adc-tok-2');
+    assert.equal(tokClient.getToken(false), 'adc-tok-2');
+  });
+
+  await t.test('10. invalid Drive paths fail fast without creating any runtime, and fast path makes zero Drive calls', async () => {
+    const sPath = path.join(tmpDir, 'fast.py');
+    fs.writeFileSync(sPath, 'print("fast")\n', 'utf8');
+    mock.state.drive.calls.length = 0;
+    const fastRes = await mcp.callTool('colab_run_script', { path: sPath, keep: false });
+    assert.equal(fastRes.structuredContent.ok, true);
+    assert.equal(mock.state.drive.calls.length, 0);
+
+    const beforeRtCount = mock.state.nextRt;
+    const badInputs = [
+      { path: sPath, saveScriptToDrive: '../escape.py' },
+      { path: sPath, saveScriptToDrive: 'My Drive/' },
+      { path: sPath, drivePull: [{ drivePath: 'ok/file', remotePath: '/content/../etc/passwd' }] },
+      { path: sPath, drivePull: 'not-an-array' },
+      { path: sPath, drivePush: [{ remotePath: '', drivePath: 'out' }] },
+      { path: sPath, drivePush: [{ remotePath: 'out', drivePath: 'a/./b' }] },
+    ];
+    for (const args of badInputs) {
+      const badRes = await mcp.callTool('colab_run_script', args);
+      assert.equal(badRes.isError, true);
+      assert.equal(mock.state.nextRt, beforeRtCount);
+      assert.equal(mock.state.runtimes.size, 0);
+    }
+  });
+
+  await t.test('11. Google Drive full roundtrip, single-doc reject, SHA-256, 308 chunks, 0-byte, PATCH, partial push, cleanup', async () => {
+    const contentRoot = path.join(tmpDir, 'colab-content');
+    fs.mkdirSync(contentRoot, { recursive: true });
+    mock.state.contentRoot = contentRoot;
+    mock.state.execPythonUserScripts = true;
+
+    const sha256 = (buf) => crypto.createHash('sha256').update(buf).digest('hex');
+    const drive = mock.state.drive;
+    drive.calls.length = 0;
+    drive.headerViolations.length = 0;
+    drive.pageSizeLimit = 2; // Force pageToken pagination in files.list
+
+    // Seed Drive tree:
+    // - datasets/user's_notes.txt (apostrophe in filename)
+    // - datasets/exp1/{meta.json, extra1.txt, sub/shard's_0.bin, gdoc_skip (workspace doc)}
+    // - datasets/native_doc (workspace doc for single-file pull rejection)
+    // - colab-train/runs/exp1/out/existing.txt (for in-place PATCH overwrite)
+    const fDatasets = putMockDriveItem(drive, {
+      parentId: 'root',
+      name: 'datasets',
+      mimeType: 'application/vnd.google-apps.folder',
+    });
+    const noteBuf = Buffer.from("note with apostrophe ' and unicode 🚀\n", 'utf8');
+    putMockDriveItem(drive, { parentId: fDatasets.id, name: "user's_notes.txt", content: noteBuf });
+    putMockDriveItem(drive, {
+      parentId: fDatasets.id,
+      name: 'native_doc',
+      mimeType: 'application/vnd.google-apps.document',
+    });
+
+    const fExp1 = putMockDriveItem(drive, {
+      parentId: fDatasets.id,
+      name: 'exp1',
+      mimeType: 'application/vnd.google-apps.folder',
+    });
+    const metaBuf = Buffer.from('{"lr": 0.001}\n', 'utf8');
+    const extraBuf = Buffer.from('extra-page-item\n', 'utf8');
+    putMockDriveItem(drive, { parentId: fExp1.id, name: 'meta.json', content: metaBuf });
+    putMockDriveItem(drive, { parentId: fExp1.id, name: 'extra1.txt', content: extraBuf });
+    putMockDriveItem(drive, {
+      parentId: fExp1.id,
+      name: 'gdoc_skip',
+      mimeType: 'application/vnd.google-apps.document',
+    });
+    const fSub = putMockDriveItem(drive, {
+      parentId: fExp1.id,
+      name: 'sub',
+      mimeType: 'application/vnd.google-apps.folder',
+    });
+    const shardBuf = crypto.randomBytes(128 * 1024);
+    putMockDriveItem(drive, { parentId: fSub.id, name: "shard's_0.bin", content: shardBuf });
+
+    // Pre-seed existing file for in-place PATCH overwrite
+    const fColabTrain = putMockDriveItem(drive, {
+      parentId: 'root',
+      name: 'colab-train',
+      mimeType: 'application/vnd.google-apps.folder',
+    });
+    const fRuns = putMockDriveItem(drive, {
+      parentId: fColabTrain.id,
+      name: 'runs',
+      mimeType: 'application/vnd.google-apps.folder',
+    });
+    const fRunExp = putMockDriveItem(drive, {
+      parentId: fRuns.id,
+      name: 'exp1',
+      mimeType: 'application/vnd.google-apps.folder',
+    });
+    const fRunOut = putMockDriveItem(drive, {
+      parentId: fRunExp.id,
+      name: 'out',
+      mimeType: 'application/vnd.google-apps.folder',
+    });
+    const existingItem = putMockDriveItem(drive, {
+      parentId: fRunOut.id,
+      name: 'existing.txt',
+      content: Buffer.from('old-content\n', 'utf8'),
+    });
+
+    const largeBytes = crypto.randomBytes(9 * 1024 * 1024 + 321);
+    const largeHex = sha256(largeBytes);
+    const largeB64 = largeBytes.toString('base64');
+    const metricsPayload = '{"acc": 0.99}\n';
+    const existingPayload = 'new-patched-content\n';
+
+    const trainScriptPath = path.join(tmpDir, 'drive_train.py');
+    const trainScriptCode = [
+      'import base64, hashlib, os, pathlib',
+      'assert "mock-adc-token" not in repr(dict(os.environ)), "token leaked into os.environ"',
+      'assert "COLAB_TOKEN" not in os.environ',
+      'root = pathlib.Path(os.getcwd())',
+      'assert (root / "notes.txt").read_bytes()',
+      'assert (root / "data" / "meta.json").read_bytes()',
+      'assert (root / "data" / "sub" / "shard\'s_0.bin").read_bytes()',
+      'out_dir = root / "out"',
+      'sub_out = out_dir / "sub"',
+      'sub_out.mkdir(parents=True, exist_ok=True)',
+      `(root / "metrics.json").write_bytes(${JSON.stringify(metricsPayload)}.encode("utf-8"))`,
+      '(out_dir / "empty.bin").write_bytes(b"")',
+      `(out_dir / "existing.txt").write_bytes(${JSON.stringify(existingPayload)}.encode("utf-8"))`,
+      `(sub_out / "large_weights.bin").write_bytes(base64.b64decode(${JSON.stringify(largeB64)}))`,
+      'print("TRAIN_OK:" + os.environ.get("RUN_TAG", ""))',
+    ].join('\n');
+    fs.writeFileSync(trainScriptPath, trainScriptCode, 'utf8');
+
+    const res = await mcp.callTool('colab_run_script', {
+      path: trainScriptPath,
+      keep: false,
+      env: { RUN_TAG: 'exp1' },
+      saveScriptToDrive: 'My Drive/colab-train/runs/exp1/train.py',
+      drivePull: [
+        { drivePath: "datasets/user's_notes.txt", remotePath: 'notes.txt' },
+        { drivePath: 'datasets/exp1', remotePath: '/content/data' },
+      ],
+      drivePush: [
+        { remotePath: 'metrics.json', drivePath: 'colab-train/runs/exp1/metrics.json' },
+        { remotePath: 'out', drivePath: 'colab-train/runs/exp1/out' },
+      ],
+    });
+
+    assert.equal(res.structuredContent.ok, true);
+    assert.match(res.structuredContent.stdout, /TRAIN_OK:exp1/);
+    assert.equal(res.structuredContent.stdout.includes('mock-adc-token'), false);
+    assert.equal(res.structuredContent.stderr.includes('mock-adc-token'), false);
+    assert.equal(mock.state.runtimes.size, 0);
+
+    // Check pulled files SHA-256 & skipped Google Workspace native doc
+    assert.equal(sha256(fs.readFileSync(path.join(contentRoot, 'notes.txt'))), sha256(noteBuf));
+    assert.equal(sha256(fs.readFileSync(path.join(contentRoot, 'data', 'meta.json'))), sha256(metaBuf));
+    assert.equal(sha256(fs.readFileSync(path.join(contentRoot, 'data', 'extra1.txt'))), sha256(extraBuf));
+    assert.equal(sha256(fs.readFileSync(path.join(contentRoot, 'data', 'sub', "shard's_0.bin"))), sha256(shardBuf));
+    const folderPull = res.structuredContent.drivePre.pulled[1];
+    assert.equal(folderPull.skipped.length, 1);
+    assert.equal(folderPull.skipped[0].drivePath, 'datasets/exp1/gdoc_skip');
+
+    // Check saved script in Drive is original un-injected script
+    const savedScriptItem = findMockDrivePath(drive, 'colab-train/runs/exp1/train.py');
+    assert.ok(savedScriptItem);
+    assert.equal(sha256(savedScriptItem.content), sha256(Buffer.from(trainScriptCode, 'utf8')));
+
+    // Check pushed files, 0-byte, >8MiB 308 chunking, and in-place PATCH overwrite
+    const pushedMetrics = findMockDrivePath(drive, 'colab-train/runs/exp1/metrics.json');
+    const pushedEmpty = findMockDrivePath(drive, 'colab-train/runs/exp1/out/empty.bin');
+    const pushedLarge = findMockDrivePath(drive, 'colab-train/runs/exp1/out/sub/large_weights.bin');
+    const patchedExisting = findMockDrivePath(drive, 'colab-train/runs/exp1/out/existing.txt');
+    assert.equal(pushedMetrics.content.toString('utf8'), metricsPayload);
+    assert.equal(pushedEmpty.content.length, 0);
+    assert.equal(sha256(pushedLarge.content), largeHex);
+    assert.equal(patchedExisting.id, existingItem.id);
+    assert.equal(patchedExisting.revisions, 2);
+    assert.equal(patchedExisting.content.toString('utf8'), existingPayload);
+
+    assert.equal(drive.headerViolations.length, 0);
+    assert.ok(drive.calls.length > 0);
+    assert.equal(drive.saw308, true);
+    assert.equal(drive.sawZeroByteNoRange, true);
+    assert.equal(drive.sawInPlacePatch, true);
+    assert.equal(drive.sawPagination, true);
+
+    // Reject single-file pull of Google Workspace native doc & cleanup runtime in finally
+    mock.state.deletedSessions.length = 0;
+    mock.state.deletedRuntimes.length = 0;
+    const docRejectRes = await mcp.callTool('colab_run_script', {
+      path: trainScriptPath,
+      keep: false,
+      drivePull: [{ drivePath: 'datasets/native_doc', remotePath: 'native.txt' }],
+    });
+    assert.equal(docRejectRes.isError, true);
+    assert.equal(mock.state.deletedSessions.length, 1);
+    assert.equal(mock.state.deletedRuntimes.length, 1);
+    assert.equal(mock.state.runtimes.size, 0);
+
+    // Script execution failure STILL attempts drivePush with allowMissing: true, preserving ok: false
+    const failScriptPath = path.join(tmpDir, 'fail_with_ckpt.py');
+    fs.writeFileSync(
+      failScriptPath,
+      [
+        'import pathlib',
+        'p = pathlib.Path("partial/ckpt.pt")',
+        'p.parent.mkdir(parents=True, exist_ok=True)',
+        'p.write_bytes(b"partial-ckpt-bytes")',
+        'raise RuntimeError("simulated OOM")',
+      ].join('\n'),
+      'utf8'
+    );
+    mock.state.deletedSessions.length = 0;
+    mock.state.deletedRuntimes.length = 0;
+    const partialRes = await mcp.callTool('colab_run_script', {
+      path: failScriptPath,
+      keep: false,
+      drivePush: [
+        { remotePath: 'partial/ckpt.pt', drivePath: 'colab-train/runs/fail1/ckpt.pt' },
+        { remotePath: 'partial/never_created.pt', drivePath: 'colab-train/runs/fail1/never.pt' },
+      ],
+    });
+    assert.equal(partialRes.structuredContent.ok, false);
+    assert.ok(partialRes.structuredContent.error);
+    assert.equal(partialRes.structuredContent.drivePost.pushed[0].missing, false);
+    assert.equal(partialRes.structuredContent.drivePost.pushed[1].missing, true);
+    assert.equal(
+      findMockDrivePath(drive, 'colab-train/runs/fail1/ckpt.pt').content.toString('utf8'),
+      'partial-ckpt-bytes'
+    );
+    assert.equal(mock.state.deletedSessions.length, 1);
+    assert.equal(mock.state.deletedRuntimes.length, 1);
+    assert.equal(mock.state.runtimes.size, 0);
+
+    // Script succeeds (ok: true) but drivePush fails -> ok: false + driveError + runtime cleaned up
+    const okSimplePath = path.join(tmpDir, 'ok_simple.py');
+    fs.writeFileSync(okSimplePath, 'print("done")\n', 'utf8');
+    drive.failNextUploadPut = true;
+    mock.state.deletedSessions.length = 0;
+    mock.state.deletedRuntimes.length = 0;
+    const pushFailRes = await mcp.callTool('colab_run_script', {
+      path: okSimplePath,
+      keep: false,
+      drivePush: [{ remotePath: 'partial/ckpt.pt', drivePath: 'colab-train/runs/fail2/ckpt.pt' }],
+    });
+    assert.equal(pushFailRes.structuredContent.ok, false);
+    assert.ok(pushFailRes.structuredContent.driveError);
+    assert.equal(mock.state.deletedSessions.length, 1);
+    assert.equal(mock.state.deletedRuntimes.length, 1);
+    assert.equal(mock.state.runtimes.size, 0);
+
+    mock.state.execPythonUserScripts = false;
+    mock.state.contentRoot = null;
+    drive.pageSizeLimit = 1000;
   });
 });
