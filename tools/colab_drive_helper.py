@@ -1,6 +1,6 @@
 """Pure-stdlib Google Drive v3 sync helper executed inside an isolated Colab namespace."""
 
-import base64, json, mimetypes, os, time, urllib.error, urllib.parse, urllib.request, uuid
+import base64, concurrent.futures, http.client, json, mimetypes, os, re, time, urllib.error, urllib.parse, urllib.request, uuid
 
 DEFAULT_API_BASE = "https://www.googleapis.com/drive/v3"
 DEFAULT_UPLOAD_BASE = "https://www.googleapis.com/upload/drive/v3"
@@ -8,6 +8,15 @@ FOLDER_MIME = "application/vnd.google-apps.folder"
 WORKSPACE_PREFIX = "application/vnd.google-apps."
 CHUNK_SIZE = 8 * 1024 * 1024  # 8 MiB (multiple of 256 KiB)
 RETRY_CODES = {429, 500, 502, 503, 504}
+_UNSET = object()
+
+
+class DriveHttpError(RuntimeError):
+    """HTTP error raised by Google Drive REST calls, retaining HTTP status."""
+
+    def __init__(self, message, status=None):
+        super().__init__(message)
+        self.status = status
 
 
 def _scrub(text, token):
@@ -54,21 +63,22 @@ def _rm_quiet(path):
             pass
 
 
-def _request(cfg, method, url, headers=None, data=None, allow_308=False, stream_to=None):
+def _request(cfg, method, url, headers=None, data=None, allow_308=False, stream_to=None, max_attempts=3):
     token = cfg["token"]
     hdrs = {"Authorization": f"Bearer {token}", **(headers or {})}
     if cfg.get("quota_project"):
         hdrs["X-Goog-User-Project"] = cfg["quota_project"]
     safe_url = url.split("?")[0]
+    attempts = max(1, int(max_attempts))
 
-    for attempt in range(3):
+    for attempt in range(attempts):
         if attempt > 0:
             time.sleep(0.25 * (2 ** (attempt - 1)))
         req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
         part = None
         try:
             with urllib.request.urlopen(req, timeout=120) as resp:
-                resp_hdrs = {k.lower(): v for k, v in resp.headers.items()}
+                resp_hdrs = {k.lower(): v for k, v in resp.headers.items()} if resp.headers else {}
                 if stream_to:
                     os.makedirs(os.path.dirname(stream_to) or ".", exist_ok=True)
                     part = f"{stream_to}.part-{uuid.uuid4().hex[:8]}"
@@ -83,18 +93,19 @@ def _request(cfg, method, url, headers=None, data=None, allow_308=False, stream_
                 return resp.status, resp_hdrs, resp.read()
         except urllib.error.HTTPError as e:
             if allow_308 and e.code == 308:
+                resp_hdrs = {k.lower(): v for k, v in e.headers.items()} if e.headers else {}
                 e.close()
-                return 308, {}, b""
+                return 308, resp_hdrs, b""
             code = e.code
             body = e.read(512).decode("utf-8", "replace") if e.fp else ""
             e.close()
             _rm_quiet(part)
-            if code in RETRY_CODES and attempt < 2:
+            if code in RETRY_CODES and attempt < attempts - 1:
                 continue
-            raise RuntimeError(_scrub(f"Drive HTTP {code} {method} {safe_url}: {body}", token)) from None
-        except (urllib.error.URLError, TimeoutError, OSError) as e:
+            raise DriveHttpError(_scrub(f"Drive HTTP {code} {method} {safe_url}: {body}", token), status=code) from None
+        except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as e:
             _rm_quiet(part)
-            if attempt < 2:
+            if attempt < attempts - 1:
                 continue
             raise RuntimeError(_scrub(f"Drive network error {method} {safe_url}: {e}", token)) from None
 
@@ -134,13 +145,15 @@ def _find_child(cfg, parent_id, name, mime_type=None):
     return files[0] if files else None
 
 
-def _ensure_one_folder(cfg, parent_id, name):
-    existing = _find_child(cfg, parent_id, name, mime_type=FOLDER_MIME)
-    if existing:
-        return existing["id"]
+def _create_folder(cfg, parent_id, name):
     url = f"{cfg['api_base']}/files?supportsAllDrives=true&fields=id,name,mimeType"
     created, _ = _json_request(cfg, "POST", url, body={"name": name, "mimeType": FOLDER_MIME, "parents": [parent_id]})
     return created["id"]
+
+
+def _ensure_one_folder(cfg, parent_id, name):
+    existing = _find_child(cfg, parent_id, name, mime_type=FOLDER_MIME)
+    return existing["id"] if existing else _create_folder(cfg, parent_id, name)
 
 
 def _ensure_folder_path(cfg, segs):
@@ -150,8 +163,24 @@ def _ensure_folder_path(cfg, segs):
     return cur
 
 
-def _resumable_upload(cfg, parent_id, name, total_size, chunk_iter, mime_type=None):
-    existing = _find_child(cfg, parent_id, name)
+def _map_files(fn, tasks):
+    """Run file transfer tasks with bounded 4-thread concurrency in deterministic order."""
+    task_list = list(tasks)
+    if not task_list:
+        return []
+    if len(task_list) == 1:
+        return [fn(task_list[0])]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        return list(pool.map(fn, task_list))
+
+
+def _parse_range_next_offset(hdrs):
+    m = re.search(r"bytes=0-(\d+)", (hdrs or {}).get("range", ""), re.IGNORECASE)
+    return int(m.group(1)) + 1 if m else None
+
+
+def _resumable_upload(cfg, parent_id, name, total_size, read_slice, mime_type=None, existing_item=_UNSET):
+    existing = _find_child(cfg, parent_id, name) if existing_item is _UNSET else existing_item
     if existing and existing.get("mimeType") == FOLDER_MIME:
         raise ValueError(f"Drive target is a folder, expected file: {name}")
     mime = mime_type or mimetypes.guess_type(name)[0] or "application/octet-stream"
@@ -163,33 +192,128 @@ def _resumable_upload(cfg, parent_id, name, total_size, chunk_iter, mime_type=No
         method = "POST"
         init_url = f"{cfg['upload_base']}/files?uploadType=resumable&supportsAllDrives=true&fields=id,name,size,mimeType"
         meta = {"name": name, "mimeType": mime, "parents": [parent_id]}
-    _, resp_hdrs = _json_request(cfg, method, init_url, body=meta, headers={"X-Upload-Content-Type": mime, "X-Upload-Content-Length": str(total_size)})
-    session_uri = resp_hdrs.get("location")
-    if not session_uri:
-        raise RuntimeError(f"Drive resumable init missing Location for {name}")
-    if total_size == 0:
-        _, _, raw = _request(cfg, "PUT", session_uri, headers={"Content-Length": "0"}, data=b"")
-        return json.loads(raw.decode("utf-8")) if raw else {}
-    offset, final_meta = 0, None
-    for chunk in chunk_iter():
-        end = offset + len(chunk) - 1
-        put_hdrs = {"Content-Type": mime, "Content-Length": str(len(chunk)), "Content-Range": f"bytes {offset}-{end}/{total_size}"}
-        status, _, raw = _request(cfg, "PUT", session_uri, headers=put_hdrs, data=chunk, allow_308=True)
-        offset += len(chunk)
-        if status != 308:
-            final_meta = json.loads(raw.decode("utf-8")) if raw else {}
-    if final_meta is None:
+
+    for session_try in range(2):
+        _, resp_hdrs = _json_request(
+            cfg,
+            method,
+            init_url,
+            body=meta,
+            headers={"X-Upload-Content-Type": mime, "X-Upload-Content-Length": str(total_size)},
+        )
+        session_uri = resp_hdrs.get("location")
+        if not session_uri:
+            raise RuntimeError(f"Drive resumable init missing Location for {name}")
+        session_uri = urllib.parse.urljoin(init_url, session_uri)
+
+        if total_size == 0:
+            try:
+                _, _, raw = _request(cfg, "PUT", session_uri, headers={"Content-Length": "0"}, data=b"")
+                return json.loads(raw.decode("utf-8")) if raw else {}
+            except DriveHttpError as err:
+                if err.status == 410 and session_try == 0:
+                    continue
+                raise
+
+        offset, err_count, restart_session = 0, 0, False
+        while offset < total_size:
+            to_read = min(CHUNK_SIZE, total_size - offset)
+            chunk = read_slice(offset, to_read)
+            if not chunk:
+                raise RuntimeError(f"Drive resumable upload unexpected EOF for {name} at {offset}/{total_size}")
+            end = offset + len(chunk) - 1
+            put_hdrs = {
+                "Content-Type": mime,
+                "Content-Length": str(len(chunk)),
+                "Content-Range": f"bytes {offset}-{end}/{total_size}",
+            }
+            try:
+                status, resp_put_hdrs, raw = _request(
+                    cfg, "PUT", session_uri, headers=put_hdrs, data=chunk, allow_308=True, max_attempts=1
+                )
+            except RuntimeError as err:
+                err_status = getattr(err, "status", None)
+                if err_status == 410:
+                    if session_try == 0:
+                        restart_session = True
+                        break
+                    raise
+                if err_status not in RETRY_CODES and err_status is not None:
+                    raise
+                while True:
+                    err_count += 1
+                    if err_count > 5:
+                        raise
+                    time.sleep(0.5 * err_count)
+                    try:
+                        q_status, q_hdrs, q_raw = _request(
+                            cfg,
+                            "PUT",
+                            session_uri,
+                            headers={"Content-Length": "0", "Content-Range": f"bytes */{total_size}"},
+                            data=b"",
+                            allow_308=True,
+                            max_attempts=1,
+                        )
+                    except RuntimeError as q_err:
+                        q_err_status = getattr(q_err, "status", None)
+                        if q_err_status == 410:
+                            if session_try == 0:
+                                restart_session = True
+                                break
+                            raise
+                        if q_err_status in RETRY_CODES or q_err_status is None:
+                            continue
+                        raise
+                    if q_status in (200, 201):
+                        return json.loads(q_raw.decode("utf-8")) if q_raw else {}
+                    if q_status == 308:
+                        if q_hdrs.get("location"):
+                            session_uri = urllib.parse.urljoin(session_uri, q_hdrs["location"])
+                        next_offset = _parse_range_next_offset(q_hdrs)
+                        offset = next_offset if next_offset is not None else 0
+                        break
+                    return json.loads(q_raw.decode("utf-8")) if q_raw else {}
+                if restart_session:
+                    break
+                continue
+
+            if status == 308:
+                if resp_put_hdrs.get("location"):
+                    session_uri = urllib.parse.urljoin(session_uri, resp_put_hdrs["location"])
+                next_offset = _parse_range_next_offset(resp_put_hdrs)
+                if next_offset is None:
+                    err_count = 0
+                    offset += len(chunk)
+                elif next_offset > offset:
+                    err_count = 0
+                    offset = next_offset
+                else:
+                    err_count += 1
+                    if err_count > 5:
+                        raise RuntimeError(f"Drive resumable upload stalled for {name} at offset {offset}")
+                    time.sleep(0.5 * err_count)
+                    offset = next_offset
+                continue
+            return json.loads(raw.decode("utf-8")) if raw else {}
+
+        if restart_session:
+            continue
         raise RuntimeError(f"Drive resumable upload incomplete for {name}")
-    return final_meta
+
+    raise RuntimeError(f"Drive resumable upload failed after session restart for {name}")
 
 
-def _download_media(cfg, file_id, drive_path, dest, files_out):
+def _download_media(cfg, file_id, drive_path, dest, files_out=None):
     url = f"{cfg['api_base']}/files/{urllib.parse.quote(file_id, safe='')}?alt=media&supportsAllDrives=true"
     _, _, nbytes = _request(cfg, "GET", url, stream_to=dest)
-    files_out.append({"drivePath": drive_path, "remotePath": dest, "bytes": nbytes})
+    entry = {"drivePath": drive_path, "remotePath": dest, "bytes": nbytes}
+    if files_out is not None:
+        files_out.append(entry)
+    return entry
 
 
-def _pull_folder(cfg, folder_id, drive_prefix, dest_dir, files_out, skipped_out):
+def _collect_pull_tasks(cfg, folder_id, drive_prefix, dest_dir, tasks_out, skipped_out):
     os.makedirs(dest_dir, exist_ok=True)
     seen = set()
     for child in _list_files(cfg, f"'{_escape_q(folder_id)}' in parents and trashed = false"):
@@ -199,11 +323,19 @@ def _pull_folder(cfg, folder_id, drive_prefix, dest_dir, files_out, skipped_out)
         seen.add(cname)
         cdrive, cmime = f"{drive_prefix}/{cname}", child.get("mimeType", "")
         if cmime == FOLDER_MIME:
-            _pull_folder(cfg, child["id"], cdrive, os.path.join(dest_dir, cname), files_out, skipped_out)
+            _collect_pull_tasks(cfg, child["id"], cdrive, os.path.join(dest_dir, cname), tasks_out, skipped_out)
         elif cmime.startswith(WORKSPACE_PREFIX):
             skipped_out.append({"drivePath": cdrive, "mimeType": cmime, "reason": "workspace_doc"})
         else:
-            _download_media(cfg, child["id"], cdrive, os.path.join(dest_dir, cname), files_out)
+            tasks_out.append((child["id"], cdrive, os.path.join(dest_dir, cname)))
+
+
+def _pull_folder(cfg, folder_id, drive_prefix, dest_dir, files_out, skipped_out):
+    tasks = []
+    _collect_pull_tasks(cfg, folder_id, drive_prefix, dest_dir, tasks, skipped_out)
+    files_out.extend(_map_files(lambda t: _download_media(cfg, *t), tasks))
+    files_out.sort(key=lambda x: x["drivePath"])
+    skipped_out.sort(key=lambda x: x["drivePath"])
 
 
 def pull_entry(cfg, drive_path, remote_path):
@@ -225,23 +357,57 @@ def pull_entry(cfg, drive_path, remote_path):
     return {"drivePath": norm_drive, "remotePath": dest, "files": files_out, "skipped": skipped_out}
 
 
-def _upload_local_file(cfg, local_path, parent_id, name, drive_path, files_out):
+def _upload_local_file(cfg, local_path, parent_id, name, drive_path, existing_item=_UNSET, files_out=None):
     size = os.path.getsize(local_path)
-    def gen():
+
+    def read_slice(offset, length):
         with open(local_path, "rb") as fh:
-            while buf := fh.read(CHUNK_SIZE):
-                yield buf
-    meta = _resumable_upload(cfg, parent_id, name, size, gen)
-    files_out.append({"remotePath": local_path, "drivePath": drive_path, "id": meta.get("id"), "bytes": size})
+            fh.seek(offset)
+            return fh.read(length)
+
+    meta = _resumable_upload(cfg, parent_id, name, size, read_slice, existing_item=existing_item)
+    entry = {"remotePath": local_path, "drivePath": drive_path, "id": meta.get("id"), "bytes": size}
+    if files_out is not None:
+        files_out.append(entry)
+    return entry
 
 
-def _push_dir(cfg, local_dir, folder_id, drive_prefix, files_out):
+def _collect_push_tasks(cfg, local_dir, folder_id, drive_prefix, tasks_out, is_new_folder=False):
+    folder_map, file_map = {}, {}
+    if not is_new_folder:
+        for child in _list_files(cfg, f"'{_escape_q(folder_id)}' in parents and trashed = false"):
+            cname = child.get("name", "")
+            if not cname:
+                continue
+            if child.get("mimeType") == FOLDER_MIME:
+                folder_map.setdefault(cname, child["id"])
+            else:
+                file_map.setdefault(cname, child)
+
     for name in sorted(os.listdir(local_dir)):
         full, cdrive = os.path.join(local_dir, name), f"{drive_prefix}/{name}"
         if os.path.isdir(full):
-            _push_dir(cfg, full, _ensure_one_folder(cfg, folder_id, name), cdrive, files_out)
+            sub_id = folder_map.get(name)
+            created_here = False
+            if not sub_id:
+                sub_id = _create_folder(cfg, folder_id, name)
+                folder_map[name] = sub_id
+                created_here = True
+            _collect_push_tasks(cfg, full, sub_id, cdrive, tasks_out, is_new_folder=created_here)
         elif os.path.isfile(full):
-            _upload_local_file(cfg, full, folder_id, name, cdrive, files_out)
+            existing = file_map.get(name)
+            if existing is None and name in folder_map:
+                existing = {"id": folder_map[name], "name": name, "mimeType": FOLDER_MIME}
+            tasks_out.append((full, folder_id, name, cdrive, existing))
+
+
+def _push_dir(cfg, local_dir, folder_id, drive_prefix, files_out):
+    if not mimetypes.inited:
+        mimetypes.init()
+    tasks = []
+    _collect_push_tasks(cfg, local_dir, folder_id, drive_prefix, tasks)
+    files_out.extend(_map_files(lambda t: _upload_local_file(cfg, t[0], t[1], t[2], t[3], existing_item=t[4]), tasks))
+    files_out.sort(key=lambda x: x["drivePath"])
 
 
 def push_entry(cfg, remote_path, drive_path, allow_missing=False):
@@ -255,24 +421,31 @@ def push_entry(cfg, remote_path, drive_path, allow_missing=False):
     if os.path.isdir(src):
         _push_dir(cfg, src, _ensure_folder_path(cfg, segs), norm_drive, files_out)
     else:
-        _upload_local_file(cfg, src, _ensure_folder_path(cfg, segs[:-1]), segs[-1], norm_drive, files_out)
+        _upload_local_file(cfg, src, _ensure_folder_path(cfg, segs[:-1]), segs[-1], norm_drive, files_out=files_out)
     return {"remotePath": src, "drivePath": norm_drive, "files": files_out, "missing": False}
 
 
-def run_drive_ops(payload):
+def run_drive_ops(payload, content_root=None):
     cfg = {
         "token": payload["token"],
         "quota_project": payload.get("quota_project") or "",
         "api_base": (payload.get("api_base") or DEFAULT_API_BASE).rstrip("/"),
         "upload_base": (payload.get("upload_base") or DEFAULT_UPLOAD_BASE).rstrip("/"),
-        "content_root": payload.get("content_root") or os.environ.get("COLAB_DRIVE_CONTENT_ROOT") or "/content",
+        "content_root": payload.get("content_root") or content_root or os.environ.get("COLAB_DRIVE_CONTENT_ROOT") or "/content",
     }
     res = {"ok": True}
     if payload.get("save_script"):
         s = payload["save_script"]
         segs, norm_drive = normalize_drive_path(s["drivePath"])
         raw = base64.b64decode(s["content_b64"])
-        meta = _resumable_upload(cfg, _ensure_folder_path(cfg, segs[:-1]), segs[-1], len(raw), lambda: (raw[i : i + CHUNK_SIZE] for i in range(0, len(raw), CHUNK_SIZE)), mime_type="text/x-python")
+        meta = _resumable_upload(
+            cfg,
+            _ensure_folder_path(cfg, segs[:-1]),
+            segs[-1],
+            len(raw),
+            lambda offset, length, data=raw: data[offset : offset + length],
+            mime_type="text/x-python",
+        )
         res["savedScript"] = {"drivePath": norm_drive, "id": meta.get("id"), "bytes": len(raw)}
     if payload.get("pulls"):
         res["pulled"] = [pull_entry(cfg, p["drivePath"], p["remotePath"]) for p in payload["pulls"]]
@@ -283,3 +456,32 @@ def run_drive_ops(payload):
 
 def run_and_print(payload):
     print("__COLAB_DRIVE_RESULT__:" + json.dumps(run_drive_ops(payload), ensure_ascii=True))
+
+
+def run_from_file(payload_path, content_root=None):
+    """Read Drive JSON payload from an ephemeral file, zero-wipe and unlink it before any network I/O, then execute."""
+    root = content_root or os.environ.get("COLAB_DRIVE_CONTENT_ROOT") or "/content"
+    resolved = resolve_remote_path(payload_path, root)
+    raw = b""
+    try:
+        with open(resolved, "rb") as fh:
+            raw = fh.read()
+    finally:
+        if raw:
+            try:
+                with open(resolved, "r+b") as fh:
+                    fh.seek(0)
+                    fh.write(b"\x00" * len(raw))
+                    fh.flush()
+            except OSError:
+                pass
+        _rm_quiet(resolved)
+
+    payload = json.loads(raw.decode("utf-8"))
+    raw = b""
+    try:
+        res = run_drive_ops(payload, content_root=root)
+    finally:
+        if isinstance(payload, dict):
+            payload.pop("token", None)
+    print("__COLAB_DRIVE_RESULT__:" + json.dumps(res, ensure_ascii=True))

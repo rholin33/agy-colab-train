@@ -4,6 +4,7 @@ state.json
 *.tmp-*
 *.part-*
 node_modules/
+promo/
 .DS_Store
 Thumbs.db
 __pycache__/
