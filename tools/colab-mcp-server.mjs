@@ -129,29 +129,47 @@ async function isRuntimeAlive(runtimeName) {
   }
 }
 
-async function ensureManagedRuntime(spec = 'gpu_t4') {
+async function createRuntimeForSpec(spec) {
   if (!SPECS[spec]) {
     throw new Error(`unknown spec '${spec}'; valid options: ${Object.keys(SPECS).join(', ')}`);
   }
-  const st = loadState();
-  let previousRuntime;
-  if (st.runtime && Date.now() - (st.at || 0) < RUNTIME_TTL_MS) {
-    if (st.spec === spec) {
-      if (await isRuntimeAlive(st.runtime)) {
-        return { ok: true, runtime: st.runtime, spec, reused: true };
-      }
-      forgetRuntime(st.runtime);
-    } else {
-      previousRuntime = st.runtime;
-    }
-  }
-
   const rt = await client.callTool('create_runtime', {
     requestId: randomUUID(),
     runtime: { runtimeSpec: SPECS[spec] },
   });
   const runtime = pickRuntime(rt.text) || rt.structured?.name || null;
   if (!runtime) return { ok: false, stage: 'create_runtime', detail: rt.text.slice(0, 500) };
+  return { ok: true, runtime };
+}
+
+async function ensureManagedRuntime(spec = 'gpu_t4', { replaceExisting = true } = {}) {
+  if (!SPECS[spec]) {
+    throw new Error(`unknown spec '${spec}'; valid options: ${Object.keys(SPECS).join(', ')}`);
+  }
+  const st = loadState();
+  let previousRuntime;
+  let replacedRuntime;
+  let previousRuntimeDeleted;
+  if (st.runtime && Date.now() - (st.at || 0) < RUNTIME_TTL_MS) {
+    if (st.spec === spec) {
+      if (await isRuntimeAlive(st.runtime)) {
+        return { ok: true, runtime: st.runtime, spec, reused: true };
+      }
+      forgetRuntime(st.runtime);
+    } else if (replaceExisting) {
+      await client.callTool('delete_runtime', { name: st.runtime }).catch(() => {});
+      forgetRuntime(st.runtime);
+      replacedRuntime = st.runtime;
+      previousRuntimeDeleted = true;
+    } else {
+      previousRuntime = st.runtime;
+      previousRuntimeDeleted = false;
+    }
+  }
+
+  const created = await createRuntimeForSpec(spec);
+  if (!created.ok) return created;
+  const { runtime } = created;
 
   saveState({ runtime, spec, at: Date.now() });
   return {
@@ -159,7 +177,8 @@ async function ensureManagedRuntime(spec = 'gpu_t4') {
     runtime,
     spec,
     reused: false,
-    ...(previousRuntime ? { previousRuntime } : {}),
+    ...(replacedRuntime ? { replacedRuntime, previousRuntimeDeleted } : {}),
+    ...(previousRuntime ? { previousRuntime, previousRuntimeDeleted } : {}),
   };
 }
 
@@ -216,25 +235,22 @@ function validateDriveOptions({ drivePull, drivePush, saveScriptToDrive }) {
 }
 
 let cachedHelperB64 = null;
-function buildDriveExecCode(payload) {
+function buildDriveExecCode(payloadPath) {
   if (!cachedHelperB64) {
     cachedHelperB64 = Buffer.from(fs.readFileSync(HELPER_PATH, 'utf8'), 'utf8').toString('base64');
   }
-  const payloadB64 = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64');
   return [
     'def _colab_drive_entry():',
-    '    import base64 as _b64, json as _json',
+    '    import base64 as _b64',
     '    _ns = {}',
     `    _code = _b64.b64decode(${JSON.stringify(cachedHelperB64)}).decode("utf-8")`,
-    `    _payload = _json.loads(_b64.b64decode(${JSON.stringify(payloadB64)}).decode("utf-8"))`,
+    `    _payload_path = ${JSON.stringify(payloadPath)}`,
     '    try:',
     '        exec(compile(_code, "colab_drive_helper.py", "exec"), _ns, _ns)',
-    '        _ns["run_and_print"](_payload)',
+    '        _ns["run_from_file"](_payload_path)',
     '    finally:',
-    '        if isinstance(_payload, dict):',
-    '            _payload.pop("token", None)',
     '        _ns.clear()',
-    '        del _payload, _ns, _code',
+    '        del _payload_path, _ns, _code',
     'try:',
     '    _colab_drive_entry()',
     'finally:',
@@ -270,22 +286,33 @@ async function executeWithReattach(session, execId, code, retries) {
   }
 }
 
-async function runDriveStep(session, retries, payload) {
+async function runDriveStep(runtime, session, retries, payload) {
   const token = payload.token;
-  const code = buildDriveExecCode(payload);
-  const { execRes } = await executeWithReattach(session, randomUUID(), code, retries);
-  const pRes = execRes?.structured || {};
-  const stdout = pRes.stdout ?? execRes?.text ?? '';
-  const stderr = pRes.stderr ?? '';
-  if (pRes.executionError || execRes?.isError) {
-    const rawMsg = pRes.executionError?.evalue || pRes.executionError?.message || stderr || stdout || 'Drive helper failed';
-    throw new Error(scrubToken(String(rawMsg), token));
+  const tempRemotePath = `/content/.colab_drv_${randomUUID()}.json`;
+  const payloadBuf = Buffer.from(JSON.stringify(payload), 'utf8');
+  try {
+    await client.uploadBytes(runtime, tempRemotePath, payloadBuf);
+  } finally {
+    payloadBuf.fill(0);
   }
-  const parsed = parseDriveResult(stdout);
-  if (!parsed || !parsed.ok) {
-    throw new Error(scrubToken(`Drive helper returned invalid result: ${stdout.slice(0, 300)}`, token));
+  try {
+    const code = buildDriveExecCode(tempRemotePath);
+    const { execRes } = await executeWithReattach(session, randomUUID(), code, retries);
+    const pRes = execRes?.structured || {};
+    const stdout = pRes.stdout ?? execRes?.text ?? '';
+    const stderr = pRes.stderr ?? '';
+    if (pRes.executionError || execRes?.isError) {
+      const rawMsg = pRes.executionError?.evalue || pRes.executionError?.message || stderr || stdout || 'Drive helper failed';
+      throw new Error(scrubToken(String(rawMsg), token));
+    }
+    const parsed = parseDriveResult(stdout);
+    if (!parsed || !parsed.ok) {
+      throw new Error(scrubToken(`Drive helper returned invalid result: ${stdout.slice(0, 300)}`, token));
+    }
+    return parsed;
+  } finally {
+    await client.deleteRemoteFile(runtime, tempRemotePath).catch(() => {});
   }
-  return parsed;
 }
 
 const tools = {
@@ -311,9 +338,14 @@ const tools = {
           enum: Object.keys(SPECS),
           description: 'gpu_t4 / gpu_t4_highmem / gpu_l4 / gpu_a100 / gpu_h100 / cpu (default gpu_t4)',
         },
+        replaceExisting: {
+          type: 'boolean',
+          description: 'Delete any cached kept runtime of a different spec before creating the new one (default true)',
+        },
       },
     },
-    handler: async ({ spec = 'gpu_t4' } = {}) => ensureManagedRuntime(spec),
+    handler: async ({ spec = 'gpu_t4', replaceExisting = true } = {}) =>
+      ensureManagedRuntime(spec, { replaceExisting }),
   },
 
   colab_run_script: {
@@ -385,17 +417,27 @@ const tools = {
       const hasPreDrive = hasSaveScript || pulls.length > 0;
       const hasPostDrive = pushes.length > 0;
 
-      let targetRuntime = normalizeRuntimeName(explicitRuntime);
-      let reused = Boolean(targetRuntime);
-      if (!targetRuntime) {
+      const normExplicit = normalizeRuntimeName(explicitRuntime);
+      let targetRuntime;
+      let reused;
+      let shouldDeleteRuntime;
+      if (normExplicit) {
+        targetRuntime = normExplicit;
+        reused = true;
+        shouldDeleteRuntime = false;
+      } else if (keep) {
         const ensured = await ensureManagedRuntime(spec);
         if (!ensured.ok) return ensured;
         targetRuntime = ensured.runtime;
         reused = ensured.reused;
+        shouldDeleteRuntime = false;
+      } else {
+        const created = await createRuntimeForSpec(spec);
+        if (!created.ok) return created;
+        targetRuntime = created.runtime;
+        reused = false;
+        shouldDeleteRuntime = true;
       }
-
-      const ownedByState = targetRuntime === loadState().runtime;
-      const shouldDeleteRuntime = !keep && (!explicitRuntime || ownedByState);
       const retries = Math.min(36, Math.max(0, Number.isFinite(Number(maxReattach)) ? Math.trunc(Number(maxReattach)) : 6));
       const execId = executionId || randomUUID();
       let session = null;
@@ -412,8 +454,8 @@ const tools = {
 
         let drivePre = null;
         if (hasPreDrive) {
-          const preToken = client.getToken(false);
-          drivePre = await runDriveStep(session, retries, {
+          const preToken = await client.getToken(false);
+          drivePre = await runDriveStep(targetRuntime, session, retries, {
             token: preToken,
             quota_project: QUOTA_PROJECT,
             ...driveBases,
@@ -438,8 +480,8 @@ const tools = {
         if (hasPostDrive) {
           let pushToken = '';
           try {
-            pushToken = client.getToken(true);
-            drivePost = await runDriveStep(session, retries, {
+            pushToken = await client.getToken(true);
+            drivePost = await runDriveStep(targetRuntime, session, retries, {
               token: pushToken,
               quota_project: QUOTA_PROJECT,
               ...driveBases,
@@ -476,7 +518,6 @@ const tools = {
         }
         if (shouldDeleteRuntime && targetRuntime) {
           await client.callTool('delete_runtime', { name: targetRuntime }).catch(() => {});
-          forgetRuntime(targetRuntime);
         }
       }
     },
@@ -597,13 +638,17 @@ async function handleMessage(msg) {
     }
     try {
       const out = await t.handler(msg.params?.arguments || {});
+      const result = {
+        content: [{ type: 'text', text: typeof out === 'string' ? out : JSON.stringify(out, null, 2) }],
+        structuredContent: out && typeof out === 'object' ? out : undefined,
+      };
+      if (out && typeof out === 'object' && out.ok === false) {
+        result.isError = true;
+      }
       send({
         jsonrpc: '2.0',
         id: msg.id,
-        result: {
-          content: [{ type: 'text', text: typeof out === 'string' ? out : JSON.stringify(out, null, 2) }],
-          structuredContent: out && typeof out === 'object' ? out : undefined,
-        },
+        result,
       });
     } catch (e) {
       send({
@@ -621,7 +666,7 @@ async function handleMessage(msg) {
 }
 
 let rawBuf = Buffer.alloc(0);
-let pendingChain = Promise.resolve();
+const inFlight = new Set();
 
 process.stdin.on('data', (chunk) => {
   rawBuf = Buffer.concat([rawBuf, Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)]);
@@ -637,15 +682,29 @@ process.stdin.on('data', (chunk) => {
     } catch {
       continue;
     }
-    pendingChain = pendingChain.then(() => handleMessage(msg)).catch((err) => {
-      process.stderr.write(`colab-train dispatch error: ${err.message}\n`);
-    });
+    const p = Promise.resolve()
+      .then(() => handleMessage(msg))
+      .catch((err) => {
+        process.stderr.write(`colab-train dispatch error: ${err.message}\n`);
+      })
+      .finally(() => {
+        inFlight.delete(p);
+      });
+    inFlight.add(p);
   }
 });
 
+let shuttingDown = false;
 for (const sig of ['SIGINT', 'SIGTERM']) {
   process.on(sig, () => {
-    pendingChain.finally(() => process.exit(0));
+    if (shuttingDown) return;
+    shuttingDown = true;
+    const timer = setTimeout(() => process.exit(0), 2000);
+    timer.unref();
+    Promise.allSettled([...inFlight]).finally(() => {
+      clearTimeout(timer);
+      process.exit(0);
+    });
   });
 }
 

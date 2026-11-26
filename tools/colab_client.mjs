@@ -4,8 +4,11 @@ import http from 'node:http';
 import https from 'node:https';
 import path from 'node:path';
 import tls from 'node:tls';
-import { execFileSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { promisify } from 'node:util';
+
+const execFileAsync = promisify(execFile);
 
 const DEFAULT_ENDPOINT = process.env.COLAB_MCP_URL || 'https://colaboratory.googleapis.com/mcp';
 
@@ -39,37 +42,42 @@ export function findGcloud(preferred) {
   return 'gcloud';
 }
 
-let winProxyCache;
+const WIN_PROXY_TTL_MS = 15_000;
+let winProxyCache = null;
 
-function readWindowsSystemProxy() {
-  if (winProxyCache !== undefined) return winProxyCache;
-  winProxyCache = null;
+async function readWindowsSystemProxy() {
   if (process.platform !== 'win32') return null;
+  if (winProxyCache && Date.now() - winProxyCache.at < WIN_PROXY_TTL_MS) {
+    return winProxyCache.map;
+  }
+  let map = null;
   try {
-    const out = execFileSync(
+    const { stdout } = await execFileAsync(
       'reg',
       ['query', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings'],
       { encoding: 'utf8', windowsHide: true, timeout: 5000 }
     );
-    const enabled = /ProxyEnable\s+REG_DWORD\s+0x1\b/i.test(out);
-    const m = out.match(/ProxyServer\s+REG_SZ\s+([^\r\n]+)/i);
-    if (!enabled || !m?.[1]) return null;
-    const raw = m[1].trim();
-    if (!raw) return null;
-    const map = {};
-    if (raw.includes('=')) {
-      for (const part of raw.split(';')) {
-        const idx = part.indexOf('=');
-        if (idx > 0) map[part.slice(0, idx).trim().toLowerCase()] = part.slice(idx + 1).trim();
+    const enabled = /ProxyEnable\s+REG_DWORD\s+0x1\b/i.test(stdout);
+    const m = stdout.match(/ProxyServer\s+REG_SZ\s+([^\r\n]+)/i);
+    if (enabled && m?.[1]) {
+      const raw = m[1].trim();
+      if (raw) {
+        map = {};
+        if (raw.includes('=')) {
+          for (const part of raw.split(';')) {
+            const idx = part.indexOf('=');
+            if (idx > 0) map[part.slice(0, idx).trim().toLowerCase()] = part.slice(idx + 1).trim();
+          }
+        } else {
+          map.all = raw;
+        }
       }
-    } else {
-      map.all = raw;
     }
-    winProxyCache = map;
   } catch {
-    winProxyCache = null;
+    map = null;
   }
-  return winProxyCache;
+  winProxyCache = { map, at: Date.now() };
+  return map;
 }
 
 function normalizeProxyHref(val) {
@@ -99,7 +107,7 @@ function isBypassedByNoProxy(hostname) {
 }
 
 /** Resolve proxy URL for targetUrl while bypassing loopback and NO_PROXY entries. */
-function resolveProxyUrl(targetUrl) {
+async function resolveProxyUrl(targetUrl) {
   const u = typeof targetUrl === 'string' ? new URL(targetUrl) : targetUrl;
   if (isBypassedByNoProxy(u.hostname)) return null;
 
@@ -109,12 +117,18 @@ function resolveProxyUrl(targetUrl) {
     : process.env.HTTP_PROXY || process.env.http_proxy || process.env.HTTPS_PROXY || process.env.https_proxy;
   if (envProxy) return normalizeProxyHref(envProxy);
 
-  const winProxy = readWindowsSystemProxy();
+  const winProxy = await readWindowsSystemProxy();
   if (!winProxy) return null;
   const selected = isHttps
     ? winProxy.https || winProxy.all || winProxy.http
     : winProxy.http || winProxy.all || winProxy.https;
   return normalizeProxyHref(selected);
+}
+
+function proxyAuthHeader(pUrl) {
+  if (!pUrl.username && !pUrl.password) return {};
+  const creds = `${decodeURIComponent(pUrl.username)}:${decodeURIComponent(pUrl.password)}`;
+  return { 'Proxy-Authorization': `Basic ${Buffer.from(creds).toString('base64')}` };
 }
 
 function openTunnelSocket(proxyUrl, targetHost, targetPort, timeoutMs) {
@@ -128,13 +142,7 @@ function openTunnelSocket(proxyUrl, targetHost, targetPort, timeoutMs) {
       path: `${targetHost}:${targetPort}`,
       headers: {
         Host: `${targetHost}:${targetPort}`,
-        ...(pUrl.username || pUrl.password
-          ? {
-              'Proxy-Authorization':
-                'Basic ' +
-                Buffer.from(`${decodeURIComponent(pUrl.username)}:${decodeURIComponent(pUrl.password)}`).toString('base64'),
-            }
-          : {}),
+        ...proxyAuthHeader(pUrl),
       },
     });
     const timer = setTimeout(() => {
@@ -170,7 +178,7 @@ async function httpRequest(targetUrl, options = {}) {
   const u = new URL(targetUrl);
   const isHttps = u.protocol === 'https:';
   const targetPort = Number(u.port) || (isHttps ? 443 : 80);
-  const proxyUrl = resolveProxyUrl(u);
+  const proxyUrl = await resolveProxyUrl(u);
 
   let tunnelSocket = null;
   if (proxyUrl && isHttps) {
@@ -196,7 +204,7 @@ async function httpRequest(targetUrl, options = {}) {
         port: Number(pUrl.port) || (pUrl.protocol === 'https:' ? 443 : 80),
         method,
         path: u.toString(),
-        headers: { Host: u.host, ...headers },
+        headers: { Host: u.host, ...proxyAuthHeader(pUrl), ...headers },
         agent: false,
       };
     } else if (proxyUrl && isHttps) {
@@ -287,59 +295,84 @@ async function httpRequest(targetUrl, options = {}) {
 }
 
 const tokenCache = new Map();
+const tokenInFlight = new Map();
+const tokenGen = new Map();
 
 function clearTokenCache(cloudSdkConfig) {
-  if (cloudSdkConfig) tokenCache.delete(cloudSdkConfig);
-  else tokenCache.clear();
+  if (cloudSdkConfig) {
+    tokenCache.delete(cloudSdkConfig);
+    tokenInFlight.delete(cloudSdkConfig);
+    tokenGen.set(cloudSdkConfig, (tokenGen.get(cloudSdkConfig) || 0) + 1);
+  } else {
+    tokenCache.clear();
+    tokenInFlight.clear();
+    for (const k of tokenGen.keys()) tokenGen.set(k, (tokenGen.get(k) || 0) + 1);
+    tokenGen.set('__default__', (tokenGen.get('__default__') || 0) + 1);
+  }
 }
 
 /** Retrieve OAuth access token via ADC or manual override, with 45-min memory cache. */
-function getAccessToken({ gcloudCmd, cloudSdkConfig, manualToken, forceRefresh = false } = {}) {
+async function getAccessToken({ gcloudCmd, cloudSdkConfig, manualToken, forceRefresh = false } = {}) {
   if (manualToken) return manualToken;
   const cacheKey = cloudSdkConfig || '__default__';
-  if (forceRefresh) tokenCache.delete(cacheKey);
-  const hit = tokenCache.get(cacheKey);
-  if (hit && Date.now() < hit.exp) return hit.token;
-
-  const gcloud = findGcloud(gcloudCmd);
-  const env = { ...process.env };
-  if (cloudSdkConfig) env.CLOUDSDK_CONFIG = cloudSdkConfig;
-
-  let out = '';
-  for (let attempt = 1; attempt <= 3; attempt++) {
-    try {
-      if (process.platform === 'win32' && /\.(cmd|bat)$/i.test(gcloud)) {
-        // Node 20.12+ throws EINVAL if spawning .cmd directly without cmd.exe.
-        const cmdLine = `""${gcloud}" auth application-default print-access-token"`;
-        out = execFileSync(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', cmdLine], {
-          encoding: 'utf8',
-          timeout: 45_000,
-          windowsHide: true,
-          windowsVerbatimArguments: true,
-          env,
-        }).trim();
-      } else {
-        out = execFileSync(gcloud, ['auth', 'application-default', 'print-access-token'], {
-          encoding: 'utf8',
-          timeout: 45_000,
-          windowsHide: true,
-          env,
-        }).trim();
-      }
-      break;
-    } catch (err) {
-      const detail = `${err?.stderr || ''}\n${err?.message || ''}`;
-      if (attempt < 3 && isTransientOrTimeoutError(detail)) {
-        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 400 * attempt);
-        continue;
-      }
-      throw err;
-    }
+  if (forceRefresh) {
+    tokenCache.delete(cacheKey);
+    tokenGen.set(cacheKey, (tokenGen.get(cacheKey) || 0) + 1);
+  } else {
+    const hit = tokenCache.get(cacheKey);
+    if (hit && Date.now() < hit.exp) return hit.token;
+    const inflight = tokenInFlight.get(cacheKey);
+    if (inflight) return inflight;
   }
 
-  if (!out) throw new Error('no ADC token: run gcloud auth application-default login first');
-  tokenCache.set(cacheKey, { token: out, exp: Date.now() + 45 * 60 * 1000 });
-  return out;
+  const myGen = tokenGen.get(cacheKey) || 0;
+  const fetchPromise = (async () => {
+    const gcloud = findGcloud(gcloudCmd);
+    const env = { ...process.env };
+    if (cloudSdkConfig) env.CLOUDSDK_CONFIG = cloudSdkConfig;
+    const isWinCmd = process.platform === 'win32' && /\.(cmd|bat)$/i.test(gcloud);
+    const file = isWinCmd ? process.env.ComSpec || 'cmd.exe' : gcloud;
+    const args = isWinCmd
+      ? ['/d', '/s', '/c', `""${gcloud}" auth application-default print-access-token"`]
+      : ['auth', 'application-default', 'print-access-token'];
+
+    let out = '';
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      try {
+        const { stdout } = await execFileAsync(file, args, {
+          encoding: 'utf8',
+          timeout: 45_000,
+          windowsHide: true,
+          ...(isWinCmd ? { windowsVerbatimArguments: true } : {}),
+          env,
+        });
+        out = stdout.trim();
+        break;
+      } catch (err) {
+        const detail = `${err?.stderr || ''}\n${err?.message || ''}`;
+        if (attempt < 3 && isTransientOrTimeoutError(detail)) {
+          await new Promise((r) => setTimeout(r, 400 * attempt));
+          continue;
+        }
+        throw err;
+      }
+    }
+
+    if (!out) throw new Error('no ADC token: run gcloud auth application-default login first');
+    if ((tokenGen.get(cacheKey) || 0) === myGen) {
+      tokenCache.set(cacheKey, { token: out, exp: Date.now() + 45 * 60 * 1000 });
+    }
+    return out;
+  })();
+
+  if (!forceRefresh) tokenInFlight.set(cacheKey, fetchPromise);
+  try {
+    return await fetchPromise;
+  } finally {
+    if (!forceRefresh && tokenInFlight.get(cacheKey) === fetchPromise) {
+      tokenInFlight.delete(cacheKey);
+    }
+  }
 }
 
 function normalizeRemoteRelPath(remotePath) {
@@ -402,7 +435,7 @@ export function createColabClient(opts = {}) {
     const body = notify
       ? { jsonrpc: '2.0', method, params }
       : { jsonrpc: '2.0', id: randomUUID(), method, params };
-    const token = getAccessToken(opts);
+    const token = await getAccessToken(opts);
     const headers = {
       'content-type': 'application/json',
       accept: 'application/json, text/event-stream',
@@ -511,20 +544,27 @@ export function createColabClient(opts = {}) {
     }
   }
 
+  const isTransientUploadError = (err) => (err?.status >= 500) || isTransientOrTimeoutError(err?.message);
+
+  async function putChunk(apiUrl, hdrs, payloadObj) {
+    const res = await httpRequest(apiUrl, {
+      method: 'PUT',
+      headers: hdrs,
+      body: JSON.stringify(payloadObj),
+      timeoutMs: 120_000,
+    });
+    if (res.status >= 200 && res.status < 300) return;
+    const err = new Error(`HTTP ${res.status}: ${res.bodyText.slice(0, 300)}`);
+    err.status = res.status;
+    throw err;
+  }
+
   async function putChunkWithRetry(apiUrl, hdrs, payloadObj) {
-    const body = JSON.stringify(payloadObj);
     for (let attempt = 1; attempt <= 3; attempt++) {
       try {
-        const res = await httpRequest(apiUrl, { method: 'PUT', headers: hdrs, body, timeoutMs: 120_000 });
-        if (res.status >= 200 && res.status < 300) return;
-        const msg = `HTTP ${res.status}: ${res.bodyText.slice(0, 300)}`;
-        if (attempt < 3 && (res.status >= 500 || isTransientOrTimeoutError(msg))) {
-          await new Promise((r) => setTimeout(r, 1000 * attempt));
-          continue;
-        }
-        throw new Error(msg);
+        return await putChunk(apiUrl, hdrs, payloadObj);
       } catch (err) {
-        if (attempt < 3 && isTransientOrTimeoutError(err.message)) {
+        if (attempt < 3 && isTransientUploadError(err)) {
           await new Promise((r) => setTimeout(r, 1000 * attempt));
           continue;
         }
@@ -533,48 +573,85 @@ export function createColabClient(opts = {}) {
     }
   }
 
+  async function uploadBufferWithConn(conn, rel, buf) {
+    const dir = path.posix.dirname(rel);
+    if (dir && dir !== '.') await ensureRemoteDir(conn, dir);
+    const apiUrl = `${conn.url}/api/contents/${encodeRel(rel)}`;
+    await putChunkWithRetry(apiUrl, jupyterHeaders(conn, true), {
+      type: 'file',
+      format: 'base64',
+      content: buf.toString('base64'),
+    });
+    return { ok: true, remotePath: `/${rel}`, bytes: buf.length };
+  }
+
+  async function uploadBytes(runtimeName, remotePath, buf) {
+    const raw = Buffer.isBuffer(buf) ? buf : Buffer.from(buf);
+    const rel = normalizeRemoteRelPath(remotePath);
+    const conn = await getConnectionInfo(runtimeName);
+    return uploadBufferWithConn(conn, rel, raw);
+  }
+
+  async function deleteRemoteFile(runtimeName, remotePath) {
+    const rel = normalizeRemoteRelPath(remotePath);
+    const conn = await getConnectionInfo(runtimeName);
+    const res = await httpRequest(`${conn.url}/api/contents/${encodeRel(rel)}`, {
+      method: 'DELETE',
+      headers: jupyterHeaders(conn),
+      timeoutMs: 30_000,
+    });
+    if ((res.status >= 200 && res.status < 300) || res.status === 404) {
+      return { ok: true, remotePath: `/${rel}`, status: res.status };
+    }
+    throw new Error(`delete ${rel} failed (${res.status}): ${res.bodyText.slice(0, 300)}`);
+  }
+
   async function uploadFile(runtimeName, localPath, remotePath) {
     const abs = path.resolve(localPath);
     if (!fs.existsSync(abs)) throw new Error(`local file not found: ${abs}`);
     const stat = fs.statSync(abs);
     const rel = normalizeRemoteRelPath(remotePath);
     const conn = await getConnectionInfo(runtimeName);
-    await ensureRemoteDir(conn, path.posix.dirname(rel));
-
-    const apiUrl = `${conn.url}/api/contents/${encodeRel(rel)}`;
-    const hdrs = jupyterHeaders(conn, true);
 
     const CHUNK_BYTES = 4 * 1024 * 1024;
     if (stat.size <= CHUNK_BYTES) {
-      const buf = fs.readFileSync(abs);
-      await putChunkWithRetry(apiUrl, hdrs, {
-        type: 'file',
-        format: 'base64',
-        content: buf.toString('base64'),
-      });
-      return { ok: true, remotePath: `/${rel}`, bytes: stat.size };
+      return uploadBufferWithConn(conn, rel, fs.readFileSync(abs));
     }
 
+    await ensureRemoteDir(conn, path.posix.dirname(rel));
+    const apiUrl = `${conn.url}/api/contents/${encodeRel(rel)}`;
+    const hdrs = jupyterHeaders(conn, true);
     const totalChunks = Math.ceil(stat.size / CHUNK_BYTES);
     const fd = fs.openSync(abs, 'r');
     const chunkBuf = Buffer.allocUnsafe(CHUNK_BYTES);
     try {
-      for (let i = 0; i < totalChunks; i++) {
-        const toRead = Math.min(CHUNK_BYTES, stat.size - i * CHUNK_BYTES);
-        let offset = 0;
-        while (offset < toRead) {
-          const n = fs.readSync(fd, chunkBuf, offset, toRead - offset, i * CHUNK_BYTES + offset);
-          if (n <= 0) break;
-          offset += n;
+      for (let attempt = 1; attempt <= 3; attempt++) {
+        try {
+          for (let i = 0; i < totalChunks; i++) {
+            const toRead = Math.min(CHUNK_BYTES, stat.size - i * CHUNK_BYTES);
+            let offset = 0;
+            while (offset < toRead) {
+              const n = fs.readSync(fd, chunkBuf, offset, toRead - offset, i * CHUNK_BYTES + offset);
+              if (n <= 0) break;
+              offset += n;
+            }
+            const slice = chunkBuf.subarray(0, offset);
+            const chunkIdx = i === totalChunks - 1 ? -1 : i + 1;
+            await putChunk(apiUrl, hdrs, {
+              type: 'file',
+              format: 'base64',
+              chunk: chunkIdx,
+              content: slice.toString('base64'),
+            });
+          }
+          break;
+        } catch (err) {
+          if (attempt < 3 && isTransientUploadError(err)) {
+            await new Promise((r) => setTimeout(r, 1000 * attempt));
+            continue;
+          }
+          throw err;
         }
-        const slice = chunkBuf.subarray(0, offset);
-        const chunkIdx = i === totalChunks - 1 ? -1 : i + 1;
-        await putChunkWithRetry(apiUrl, hdrs, {
-          type: 'file',
-          format: 'base64',
-          chunk: chunkIdx,
-          content: slice.toString('base64'),
-        });
       }
     } finally {
       fs.closeSync(fd);
@@ -621,6 +698,8 @@ export function createColabClient(opts = {}) {
     callTool,
     getConnectionInfo,
     uploadFile,
+    uploadBytes,
+    deleteRemoteFile,
     downloadFile,
     getToken: (forceRefresh = false) => getAccessToken({ ...opts, forceRefresh }),
   };

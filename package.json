@@ -1,0 +1,14 @@
+{
+  "name": "agy-colab-train",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Minimal single-account Google Colab GPU training MCP plugin for Antigravity with direct Google Drive v3 sync.",
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "scripts": {
+    "test": "node --test tests/colab_mcp.test.mjs"
+  },
+  "license": "MIT"
+}
