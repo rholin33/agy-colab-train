@@ -298,25 +298,31 @@ const tokenCache = new Map();
 const tokenInFlight = new Map();
 const tokenGen = new Map();
 
-function clearTokenCache(cloudSdkConfig) {
-  if (cloudSdkConfig) {
-    tokenCache.delete(cloudSdkConfig);
-    tokenInFlight.delete(cloudSdkConfig);
-    tokenGen.set(cloudSdkConfig, (tokenGen.get(cloudSdkConfig) || 0) + 1);
-  } else {
-    tokenCache.clear();
-    tokenInFlight.clear();
-    for (const k of tokenGen.keys()) tokenGen.set(k, (tokenGen.get(k) || 0) + 1);
-    tokenGen.set('__default__', (tokenGen.get('__default__') || 0) + 1);
-  }
+function getTokenKey(cloudSdkConfig) {
+  return cloudSdkConfig || '__default__';
+}
+
+function getTokenGen(cloudSdkConfig) {
+  return tokenGen.get(getTokenKey(cloudSdkConfig)) || 0;
+}
+
+function clearTokenCacheIfGen(cloudSdkConfig, expectedGen) {
+  const key = getTokenKey(cloudSdkConfig);
+  const currentGen = tokenGen.get(key) || 0;
+  if (currentGen !== expectedGen) return false;
+  tokenCache.delete(key);
+  tokenInFlight.delete(key);
+  tokenGen.set(key, currentGen + 1);
+  return true;
 }
 
 /** Retrieve OAuth access token via ADC or manual override, with 45-min memory cache. */
 async function getAccessToken({ gcloudCmd, cloudSdkConfig, manualToken, forceRefresh = false } = {}) {
   if (manualToken) return manualToken;
-  const cacheKey = cloudSdkConfig || '__default__';
+  const cacheKey = getTokenKey(cloudSdkConfig);
   if (forceRefresh) {
     tokenCache.delete(cacheKey);
+    tokenInFlight.delete(cacheKey);
     tokenGen.set(cacheKey, (tokenGen.get(cacheKey) || 0) + 1);
   } else {
     const hit = tokenCache.get(cacheKey);
@@ -390,8 +396,8 @@ function normalizeRemoteRelPath(remotePath) {
 }
 
 export function normalizeRuntimeName(runtime) {
-  if (!runtime) return '';
-  const r = String(runtime).trim();
+  const r = String(runtime || '').trim();
+  if (!r) return '';
   return r.startsWith('runtimes/') ? r : `runtimes/${r}`;
 }
 
@@ -435,7 +441,9 @@ export function createColabClient(opts = {}) {
     const body = notify
       ? { jsonrpc: '2.0', method, params }
       : { jsonrpc: '2.0', id: randomUUID(), method, params };
+    const usedTokenGen = getTokenGen(opts.cloudSdkConfig);
     const token = await getAccessToken(opts);
+    const usedSessionId = sessionId;
     const headers = {
       'content-type': 'application/json',
       accept: 'application/json, text/event-stream',
@@ -443,7 +451,7 @@ export function createColabClient(opts = {}) {
       authorization: `Bearer ${token}`,
     };
     if (quotaProject) headers['x-goog-user-project'] = quotaProject;
-    if (sessionId) headers['mcp-session-id'] = sessionId;
+    if (usedSessionId) headers['mcp-session-id'] = usedSessionId;
 
     const res = await httpRequest(endpoint, {
       method: 'POST',
@@ -451,14 +459,16 @@ export function createColabClient(opts = {}) {
       body: JSON.stringify(body),
       timeoutMs,
     });
-    const sid = res.headers['mcp-session-id'];
-    if (sid) sessionId = Array.isArray(sid) ? sid[0] : sid;
     if (res.status < 200 || res.status >= 300) {
       const err = new Error(`HTTP ${res.status}: ${res.bodyText.slice(0, 400)}`);
       err.status = res.status;
       err.bodyText = res.bodyText;
+      err.usedTokenGen = usedTokenGen;
+      err.usedSessionId = usedSessionId;
       throw err;
     }
+    const sid = res.headers['mcp-session-id'];
+    if (sid) sessionId = Array.isArray(sid) ? sid[0] : sid;
     return parseRpcBody(res.bodyText);
   }
 
@@ -484,9 +494,8 @@ export function createColabClient(opts = {}) {
   async function callTool(name, args = {}, timeoutMs) {
     const effTimeout = timeoutMs ?? (name === 'execute_code' ? 660_000 : 60_000);
     for (let attempt = 0; attempt < 2; attempt++) {
-      await ensureUpstream();
-      const hadSession = Boolean(sessionId);
       try {
+        await ensureUpstream();
         const r = await rawRpc('tools/call', { name, arguments: args }, { timeoutMs: effTimeout });
         const result = r?.result || {};
         const text = (result.content || []).map((c) => c.text || '').join('\n');
@@ -494,13 +503,14 @@ export function createColabClient(opts = {}) {
       } catch (err) {
         const is401 = err.status === 401;
         const isStaleSession =
-          hadSession &&
+          Boolean(err.usedSessionId) &&
           (err.status === 400 || err.status === 404) &&
           /session|expired|invalid|not found/i.test(err.bodyText || err.message);
         if (attempt === 0 && (is401 || isStaleSession)) {
-          if (is401) clearTokenCache(opts.cloudSdkConfig);
-          sessionId = null;
-          initPromise = null;
+          if (is401) clearTokenCacheIfGen(opts.cloudSdkConfig, err.usedTokenGen);
+          if (err.usedSessionId && sessionId === err.usedSessionId) {
+            sessionId = null;
+          }
           continue;
         }
         throw err;

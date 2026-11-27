@@ -71,10 +71,14 @@ function createMockDriveState() {
     sawZeroByteNoRange: false,
     sawInPlacePatch: false,
     sawPagination: false,
+    sawDroppedRange308: false,
     failNextUploadPut: false,
     simulatePartial308Once: false,
+    dropRangeOn308Mode: null,
     failChunkPut503Once: false,
     failChunkPut410Once: false,
+    offsetQueryCount: 0,
+    chunkPutRanges: [],
     transferDelayMs: 0,
     activeTransfers: 0,
     peakActiveTransfers: 0,
@@ -285,6 +289,7 @@ async function handleMockDriveRequest(state, req, res, url, rawBody, origin) {
     const queryM = String(contentRange || '').match(/^bytes \*\/(\d+)$/);
     if (queryM) {
       drive.sawOffsetQuery = true;
+      drive.offsetQueryCount += 1;
       if (Number(queryM[1]) !== sess.expectedLength) {
         res.writeHead(400);
         res.end(`bad Content-Range query: ${contentRange}`);
@@ -321,10 +326,27 @@ async function handleMockDriveRequest(state, req, res, url, rawBody, origin) {
         return true;
       }
     } else {
+      drive.chunkPutRanges.push(String(contentRange || ''));
       const m = String(contentRange || '').match(/^bytes (\d+)-(\d+)\/(\d+)$/);
       if (!m || Number(m[1]) !== sess.received || Number(m[2]) - Number(m[1]) + 1 !== rawBody.length || Number(m[3]) !== sess.expectedLength) {
         res.writeHead(400);
         res.end(`bad Content-Range: ${contentRange}`);
+        return true;
+      }
+      if (drive.dropRangeOn308Mode) {
+        const mode = drive.dropRangeOn308Mode;
+        drive.sawDroppedRange308 = true;
+        const once = typeof mode === 'object' ? Boolean(mode.once) : mode !== 'always';
+        const commitOnDropRange = typeof mode === 'object' && Boolean(mode.commitOnDropRange);
+        if (once) drive.dropRangeOn308Mode = null;
+        if (commitOnDropRange) {
+          const partial = rawBody.subarray(0, Math.min(rawBody.length, 4 * 1024 * 1024));
+          sess.chunks.push(partial);
+          sess.received += partial.length;
+        }
+        drive.saw308 = true;
+        res.writeHead(308);
+        res.end();
         return true;
       }
       if (drive.simulatePartial308Once && rawBody.length > 4 * 1024 * 1024) {
@@ -390,9 +412,12 @@ function startMockColabServer() {
     failFirstAuthCount: 0,
     failStaleSessionOnce: false,
     failCreateRuntimeOnce: false,
+    createRuntimeDelayMs: 0,
+    onCreateRuntimeStart: null,
     execTransientFailuresBeforeOk: 0,
     execThrowAfterCreateSession: false,
     execDelayMs: 0,
+    onExecStart: null,
     disableFilesDownload: false,
     sseForNextExec: false,
     execPythonUserScripts: false,
@@ -467,6 +492,14 @@ function startMockColabServer() {
             return;
           }
           if (toolName === 'create_runtime') {
+            if (state.onCreateRuntimeStart) {
+              const cb = state.onCreateRuntimeStart;
+              state.onCreateRuntimeStart = null;
+              cb();
+            }
+            if (state.createRuntimeDelayMs > 0) {
+              await new Promise((r) => setTimeout(r, state.createRuntimeDelayMs));
+            }
             if (state.failCreateRuntimeOnce) {
               state.failCreateRuntimeOnce = false;
               sendResult({ content: [{ type: 'text', text: 'quota exceeded' }], isError: true });
@@ -517,8 +550,20 @@ function startMockColabServer() {
           }
           if (toolName === 'execute_code') {
             state.execCalls.push({ executionId: args.executionId, code: args.code, session: args.session });
+            if (state.onExecStart) {
+              const cb = state.onExecStart;
+              state.onExecStart = null;
+              cb();
+            }
             if (state.execDelayMs > 0) {
-              await new Promise((r) => setTimeout(r, state.execDelayMs));
+              await new Promise((r) => {
+                const t = setTimeout(r, state.execDelayMs);
+                res.once('close', () => {
+                  clearTimeout(t);
+                  r();
+                });
+              });
+              if (res.destroyed || res.writableEnded || req.socket?.destroyed) return;
             }
             if (state.execTransientFailuresBeforeOk > 0) {
               state.execTransientFailuresBeforeOk -= 1;
@@ -695,15 +740,20 @@ function startMockColabServer() {
         url: `${origin}/mcp`,
         driveApiBase: `${origin}/drive/v3`,
         driveUploadBase: `${origin}/upload/drive/v3`,
-        close: () => new Promise((r) => server.close(r)),
+        close: () => {
+          server.closeAllConnections?.();
+          return new Promise((r) => server.close(r));
+        },
       });
     });
   });
 }
 
-function startMcpProcess(mcpUrl, stateDir, extraEnv = {}) {
-  const child = spawn(process.execPath, [SERVER_PATH], {
-    stdio: ['pipe', 'pipe', 'pipe'],
+function startMcpProcess(mcpUrl, stateDir, extraEnv = {}, spawnOpts = {}) {
+  const scriptPath = spawnOpts.scriptPath || SERVER_PATH;
+  const stdio = spawnOpts.stdio || ['pipe', 'pipe', 'pipe'];
+  const child = spawn(process.execPath, [scriptPath], {
+    stdio,
     env: {
       ...process.env,
       COLAB_MCP_URL: mcpUrl,
@@ -718,6 +768,16 @@ function startMcpProcess(mcpUrl, stateDir, extraEnv = {}) {
   let raw = Buffer.alloc(0);
   const pending = new Map();
   let nextId = 1;
+  let exited = false;
+
+  child.once('exit', (code, signal) => {
+    exited = true;
+    for (const [id, entry] of pending.entries()) {
+      if (entry.timer) clearTimeout(entry.timer);
+      pending.delete(id);
+      entry.reject(new Error(`MCP server exited (code=${code}, signal=${signal})`));
+    }
+  });
 
   child.stdout.on('data', (chunk) => {
     raw = Buffer.concat([raw, chunk]);
@@ -728,9 +788,10 @@ function startMcpProcess(mcpUrl, stateDir, extraEnv = {}) {
       if (!line) continue;
       const msg = JSON.parse(line);
       if (msg.id !== undefined && pending.has(msg.id)) {
-        const resolve = pending.get(msg.id);
+        const entry = pending.get(msg.id);
         pending.delete(msg.id);
-        resolve(msg);
+        if (entry.timer) clearTimeout(entry.timer);
+        entry.resolve(msg);
       }
     }
   });
@@ -742,10 +803,7 @@ function startMcpProcess(mcpUrl, stateDir, extraEnv = {}) {
         pending.delete(id);
         reject(new Error(`RPC timeout for ${method}`));
       }, 20_000);
-      pending.set(id, (msg) => {
-        clearTimeout(timer);
-        resolve(msg);
-      });
+      pending.set(id, { resolve, reject, timer });
       child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
     });
 
@@ -760,10 +818,11 @@ function startMcpProcess(mcpUrl, stateDir, extraEnv = {}) {
     callTool,
     sendRawChunk: (buf) => child.stdin.write(buf),
     waitForId: (id) =>
-      new Promise((resolve) => {
-        pending.set(id, resolve);
+      new Promise((resolve, reject) => {
+        pending.set(id, { resolve, reject, timer: null });
       }),
     close: async () => {
+      if (exited || child.exitCode !== null || child.signalCode !== null) return;
       child.kill();
       await new Promise((r) => child.once('exit', r));
     },
@@ -1647,5 +1706,607 @@ test('agy-colab-train MCP server full offline suite', async (t) => {
       }
       await new Promise((r) => proxyServer.close(r));
     }
+  });
+
+  await t.test('17. state mutex deduplicates concurrent colab_ensure_runtime while explicit colab_delete stays non-blocking', async () => {
+    assert.equal(mock.state.runtimes.size, 0);
+    const beforeRt = mock.state.nextRt;
+    mock.state.createRuntimeDelayMs = 150;
+    try {
+      const [res1, res2] = await Promise.all([
+        mcp.callTool('colab_ensure_runtime', { spec: 'gpu_t4' }),
+        mcp.callTool('colab_ensure_runtime', { spec: 'gpu_t4' }),
+      ]);
+      assert.equal(res1.structuredContent.ok, true);
+      assert.equal(res2.structuredContent.ok, true);
+      assert.equal(res1.structuredContent.reused, false);
+      assert.equal(res2.structuredContent.reused, true);
+      assert.equal(res1.structuredContent.runtime, res2.structuredContent.runtime);
+      assert.equal(mock.state.runtimes.size, 1);
+      assert.equal(mock.state.nextRt, beforeRt + 1);
+
+      const rt1 = res1.structuredContent.runtime;
+      mock.state.createRuntimeDelayMs = 300;
+      const createStarted = new Promise((resolve) => {
+        mock.state.onCreateRuntimeStart = resolve;
+      });
+      const completionOrder = [];
+      const ensureP = mcp
+        .callTool('colab_ensure_runtime', { spec: 'gpu_a100', replaceExisting: false })
+        .then((r) => {
+          completionOrder.push('ensure');
+          return r;
+        });
+      await createStarted;
+      const delP = mcp.callTool('colab_delete', { runtime: rt1 }).then((r) => {
+        completionOrder.push('delete');
+        return r;
+      });
+
+      const [delRes, ensureRes] = await Promise.all([delP, ensureP]);
+      assert.deepEqual(completionOrder, ['delete', 'ensure']);
+      assert.equal(delRes.structuredContent.ok, true);
+      assert.equal(delRes.structuredContent.runtime, rt1);
+      assert.equal(mock.state.runtimes.has(rt1), false);
+      assert.equal(ensureRes.structuredContent.ok, true);
+      assert.equal(mock.state.runtimes.size, 1);
+      assert.equal(mock.state.runtimes.has(ensureRes.structuredContent.runtime), true);
+    } finally {
+      mock.state.createRuntimeDelayMs = 0;
+      mock.state.onCreateRuntimeStart = null;
+      await mcp.callTool('colab_delete', {});
+    }
+    assert.equal(mock.state.runtimes.size, 0);
+  });
+
+  await t.test('18. initialize 401 recovery & race-safe concurrent 401/404 recovery avoid wiping newer token/session', async () => {
+    function createCounterGcloud(dirName) {
+      const dir = path.join(tmpDir, dirName);
+      fs.mkdirSync(dir, { recursive: true });
+      const counterFile = path.join(dir, 'counter.txt');
+      const pyScript = path.join(dir, 'mock_gcloud.py');
+      fs.writeFileSync(counterFile, '0', 'utf8');
+      fs.writeFileSync(
+        pyScript,
+        [
+          'import pathlib',
+          `p = pathlib.Path(${JSON.stringify(counterFile)})`,
+          'n = int(p.read_text()) + 1',
+          'p.write_text(str(n))',
+          'print(f"tok-{n}")',
+        ].join('\n'),
+        'utf8'
+      );
+      const gcloudCmd =
+        process.platform === 'win32' ? path.join(dir, 'gcloud.cmd') : path.join(dir, 'gcloud');
+      if (process.platform === 'win32') {
+        fs.writeFileSync(gcloudCmd, `@echo off\r\n${PYTHON_CMD} "${pyScript}"\r\n`, 'utf8');
+      } else {
+        fs.writeFileSync(gcloudCmd, `#!/usr/bin/env sh\nexec ${PYTHON_CMD} "${pyScript}"\n`, 'utf8');
+        fs.chmodSync(gcloudCmd, 0o755);
+      }
+      return {
+        gcloudCmd,
+        cloudSdkConfig: path.join(dir, 'sdk-cfg'),
+        readCount: () => Number(fs.readFileSync(counterFile, 'utf8')),
+      };
+    }
+
+    let mode = 'init_401';
+    let sessionSeq = 0;
+    let initFail401Once = true;
+    const reqLog = [];
+
+    let resolveArrivedB = null;
+    let arrivedB = new Promise((r) => {
+      resolveArrivedB = r;
+    });
+    let releaseB = null;
+    let releaseBP = new Promise((r) => {
+      releaseB = r;
+    });
+    const resetBarrier = () => {
+      arrivedB = new Promise((r) => {
+        resolveArrivedB = r;
+      });
+      releaseBP = new Promise((r) => {
+        releaseB = r;
+      });
+    };
+
+    const raceServer = http.createServer((req, res) => {
+      const chunks = [];
+      req.on('data', (d) => chunks.push(d));
+      req.on('end', async () => {
+        const msg = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        const auth = req.headers['authorization'] || '';
+        const sid = req.headers['mcp-session-id'] || '';
+        const tag = msg.params?.arguments?.tag;
+
+        if (msg.method === 'initialize') {
+          if (mode === 'init_401' && initFail401Once) {
+            initFail401Once = false;
+            reqLog.push({ method: 'initialize', auth, sid, status: 401 });
+            res.writeHead(401, { 'content-type': 'text/plain' });
+            res.end('unauthorized');
+            return;
+          }
+          const newSid = `S${++sessionSeq}`;
+          reqLog.push({ method: 'initialize', auth, sid: newSid, status: 200 });
+          res.writeHead(200, { 'content-type': 'application/json', 'mcp-session-id': newSid });
+          res.end(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: '2025-06-18' } }));
+          return;
+        }
+        if (msg.method === 'notifications/initialized') {
+          res.writeHead(204);
+          res.end();
+          return;
+        }
+        if (msg.method === 'tools/call') {
+          if (mode === 'race_401' && auth === 'Bearer tok-1' && sid === 'S1') {
+            if (tag === 'A') {
+              reqLog.push({ method: 'tools/call', tag, auth, sid, status: 401 });
+              res.writeHead(401, { 'content-type': 'text/plain' });
+              res.end('unauthorized');
+              return;
+            }
+            if (tag === 'B') {
+              resolveArrivedB();
+              await releaseBP;
+              reqLog.push({ method: 'tools/call', tag, auth, sid, status: 401 });
+              res.writeHead(401, { 'content-type': 'text/plain' });
+              res.end('unauthorized');
+              return;
+            }
+          }
+          if (mode === 'race_404' && sid === 'S1') {
+            if (tag === 'A') {
+              reqLog.push({ method: 'tools/call', tag, auth, sid, status: 404 });
+              res.writeHead(404, { 'content-type': 'text/plain' });
+              res.end('session expired');
+              return;
+            }
+            if (tag === 'B') {
+              resolveArrivedB();
+              await releaseBP;
+              reqLog.push({ method: 'tools/call', tag, auth, sid, status: 404 });
+              res.writeHead(404, { 'content-type': 'text/plain' });
+              res.end('session expired');
+              return;
+            }
+          }
+          reqLog.push({ method: 'tools/call', tag, auth, sid, status: 200 });
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: {
+                content: [{ type: 'text', text: 'ok' }],
+                structuredContent: { ok: true, auth, sessionId: sid, tag },
+              },
+            })
+          );
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+    });
+
+    await new Promise((r) => raceServer.listen(0, '127.0.0.1', r));
+    const endpoint = `http://127.0.0.1:${raceServer.address().port}/mcp`;
+
+    try {
+      // A) initialize 401 recovery -> clears token cache, fetches tok-2 via gcloud, re-initializes, succeeds
+      const g1 = createCounterGcloud('gc-init-401');
+      const c1 = createColabClient({ endpoint, gcloudCmd: g1.gcloudCmd, cloudSdkConfig: g1.cloudSdkConfig });
+      const r1 = await c1.callTool('list_runtime_specs', { tag: 'init' });
+      assert.equal(r1.structured.ok, true);
+      assert.equal(r1.structured.auth, 'Bearer tok-2');
+      assert.equal(r1.structured.sessionId, 'S1');
+      assert.equal(g1.readCount(), 2);
+      assert.deepEqual(
+        reqLog.map((e) => ({ method: e.method, auth: e.auth, status: e.status })),
+        [
+          { method: 'initialize', auth: 'Bearer tok-1', status: 401 },
+          { method: 'initialize', auth: 'Bearer tok-2', status: 200 },
+          { method: 'tools/call', auth: 'Bearer tok-2', status: 200 },
+        ]
+      );
+
+      // B) Concurrent 401 race sharing S1 -> delayed Request B must NOT wipe T2 / S2
+      mode = 'race_401';
+      sessionSeq = 0;
+      resetBarrier();
+      const g2 = createCounterGcloud('gc-race-401');
+      const c2 = createColabClient({ endpoint, gcloudCmd: g2.gcloudCmd, cloudSdkConfig: g2.cloudSdkConfig });
+      const warm2 = await c2.callTool('list_runtime_specs', { tag: 'warmup' });
+      assert.equal(warm2.structured.auth, 'Bearer tok-1');
+      assert.equal(warm2.structured.sessionId, 'S1');
+      reqLog.length = 0;
+
+      const pA = c2.callTool('list_runtime_specs', { tag: 'A' });
+      const pB = c2.callTool('list_runtime_specs', { tag: 'B' });
+      const resA = await pA;
+      await arrivedB;
+      releaseB();
+      const resB = await pB;
+      const resC = await c2.callTool('list_runtime_specs', { tag: 'C' });
+
+      assert.equal(resA.structured.auth, 'Bearer tok-2');
+      assert.equal(resA.structured.sessionId, 'S2');
+      assert.equal(resB.structured.auth, 'Bearer tok-2');
+      assert.equal(resB.structured.sessionId, 'S2');
+      assert.equal(resC.structured.auth, 'Bearer tok-2');
+      assert.equal(resC.structured.sessionId, 'S2');
+      assert.equal(g2.readCount(), 2);
+      assert.equal(reqLog.filter((e) => e.method === 'initialize').length, 1);
+
+      // C) Concurrent 404 stale-session race sharing S1 -> delayed Request B must NOT wipe S2
+      mode = 'race_404';
+      sessionSeq = 0;
+      resetBarrier();
+      const g3 = createCounterGcloud('gc-race-404');
+      const c3 = createColabClient({ endpoint, gcloudCmd: g3.gcloudCmd, cloudSdkConfig: g3.cloudSdkConfig });
+      const warm3 = await c3.callTool('list_runtime_specs', { tag: 'warmup' });
+      assert.equal(warm3.structured.auth, 'Bearer tok-1');
+      assert.equal(warm3.structured.sessionId, 'S1');
+      reqLog.length = 0;
+
+      const pA2 = c3.callTool('list_runtime_specs', { tag: 'A' });
+      const pB2 = c3.callTool('list_runtime_specs', { tag: 'B' });
+      const resA2 = await pA2;
+      await arrivedB;
+      releaseB();
+      const resB2 = await pB2;
+      const resC2 = await c3.callTool('list_runtime_specs', { tag: 'C' });
+
+      assert.equal(resA2.structured.auth, 'Bearer tok-1');
+      assert.equal(resA2.structured.sessionId, 'S2');
+      assert.equal(resB2.structured.auth, 'Bearer tok-1');
+      assert.equal(resB2.structured.sessionId, 'S2');
+      assert.equal(resC2.structured.auth, 'Bearer tok-1');
+      assert.equal(resC2.structured.sessionId, 'S2');
+      assert.equal(g3.readCount(), 1);
+      assert.equal(reqLog.filter((e) => e.method === 'initialize').length, 1);
+    } finally {
+      raceServer.closeAllConnections?.();
+      await new Promise((r) => raceServer.close(r));
+    }
+  });
+
+  await t.test('19. Drive chunk PUT 308 without Range queries offset (0 vs 4 MiB partial commit) and bounds persistent stall', async () => {
+    const contentRoot = path.join(tmpDir, 'colab-content-308-norange');
+    fs.mkdirSync(contentRoot, { recursive: true });
+    mock.state.contentRoot = contentRoot;
+    mock.state.execPythonUserScripts = true;
+    const sha256 = (buf) => crypto.createHash('sha256').update(buf).digest('hex');
+    const drive = mock.state.drive;
+    drive.pageSizeLimit = 1000;
+
+    const noopScript = path.join(tmpDir, 'noop_308_norange.py');
+    fs.writeFileSync(noopScript, 'print("READY")\n', 'utf8');
+
+    try {
+      // Case A: commitOnDropRange = false -> 308 without Range, query returns 308 without Range, re-uploads chunk 0
+      const bufA = crypto.randomBytes(9 * 1024 * 1024 + 11);
+      fs.writeFileSync(path.join(contentRoot, 'drop_no_commit.bin'), bufA);
+      drive.dropRangeOn308Mode = { commitOnDropRange: false, once: true };
+      drive.sawDroppedRange308 = false;
+      drive.sawOffsetQuery = false;
+      drive.offsetQueryCount = 0;
+      drive.chunkPutRanges.length = 0;
+
+      const resA = await mcp.callTool('colab_run_script', {
+        path: noopScript,
+        keep: false,
+        drivePush: [{ remotePath: 'drop_no_commit.bin', drivePath: 'hardening/drop_no_commit.bin' }],
+      });
+      assert.equal(resA.structuredContent.ok, true);
+      assert.equal(drive.sawDroppedRange308, true);
+      assert.equal(drive.sawOffsetQuery, true);
+      assert.equal(drive.offsetQueryCount, 1);
+      assert.deepEqual(drive.chunkPutRanges, [
+        `bytes 0-8388607/${bufA.length}`,
+        `bytes 0-8388607/${bufA.length}`,
+        `bytes 8388608-${bufA.length - 1}/${bufA.length}`,
+      ]);
+      assert.equal(sha256(findMockDrivePath(drive, 'hardening/drop_no_commit.bin').content), sha256(bufA));
+
+      // Case B: commitOnDropRange = true -> 4 MiB committed, 308 without Range, query returns 0-4194303, resumes at 4194304
+      const bufB = crypto.randomBytes(9 * 1024 * 1024 + 13);
+      fs.writeFileSync(path.join(contentRoot, 'drop_commit_4m.bin'), bufB);
+      drive.dropRangeOn308Mode = { commitOnDropRange: true, once: true };
+      drive.sawDroppedRange308 = false;
+      drive.sawOffsetQuery = false;
+      drive.offsetQueryCount = 0;
+      drive.chunkPutRanges.length = 0;
+
+      const resB = await mcp.callTool('colab_run_script', {
+        path: noopScript,
+        keep: false,
+        drivePush: [{ remotePath: 'drop_commit_4m.bin', drivePath: 'hardening/drop_commit_4m.bin' }],
+      });
+      assert.equal(resB.structuredContent.ok, true);
+      assert.equal(drive.sawDroppedRange308, true);
+      assert.equal(drive.sawOffsetQuery, true);
+      assert.equal(drive.offsetQueryCount, 1);
+      assert.deepEqual(drive.chunkPutRanges, [
+        `bytes 0-8388607/${bufB.length}`,
+        `bytes 4194304-${bufB.length - 1}/${bufB.length}`,
+      ]);
+      assert.equal(sha256(findMockDrivePath(drive, 'hardening/drop_commit_4m.bin').content), sha256(bufB));
+
+      // Case C: persistent missing-Range stall hits bounded failure after >5 attempts rather than hanging
+      fs.writeFileSync(path.join(contentRoot, 'drop_stall.bin'), crypto.randomBytes(1024));
+      drive.dropRangeOn308Mode = 'always';
+      drive.offsetQueryCount = 0;
+      const resC = await mcp.callTool('colab_run_script', {
+        path: noopScript,
+        keep: false,
+        drivePush: [{ remotePath: 'drop_stall.bin', drivePath: 'hardening/drop_stall.bin' }],
+      });
+      assert.equal(resC.isError, true);
+      assert.equal(resC.structuredContent.ok, false);
+      assert.match(resC.structuredContent.driveError, /stalled/i);
+      assert.equal(drive.offsetQueryCount, 5);
+      assert.equal(mock.state.runtimes.size, 0);
+    } finally {
+      drive.dropRangeOn308Mode = null;
+      mock.state.execPythonUserScripts = false;
+      mock.state.contentRoot = null;
+    }
+  });
+
+  await t.test('20. SIGTERM/SIGINT cleans up active and mid-create ephemeral runtimes cleanly before exit', async () => {
+    const sigScript = path.join(tmpDir, 'sig_slow.py');
+    fs.writeFileSync(sigScript, 'print("running")\n', 'utf8');
+
+    const sigWrapper = path.join(tmpDir, 'sig_wrapper.mjs');
+    if (process.platform === 'win32') {
+      fs.writeFileSync(
+        sigWrapper,
+        [
+          "import { pathToFileURL } from 'node:url';",
+          "process.on('message', (sig) => process.emit(sig));",
+          'await import(pathToFileURL(process.env.COLAB_TEST_SERVER_PATH).href);',
+        ].join('\n'),
+        'utf8'
+      );
+    }
+
+    const spawnSigServer = (subDirName) => {
+      const sDir = path.join(tmpDir, subDirName);
+      if (process.platform === 'win32') {
+        return startMcpProcess(
+          mock.url,
+          sDir,
+          { COLAB_TEST_SERVER_PATH: SERVER_PATH },
+          { scriptPath: sigWrapper, stdio: ['pipe', 'pipe', 'pipe', 'ipc'] }
+        );
+      }
+      return startMcpProcess(mock.url, sDir);
+    };
+
+    const sendSig = (proc, sig) => {
+      if (process.platform === 'win32') proc.child.send(sig);
+      else proc.child.kill(sig);
+    };
+
+    // A) Active ephemeral runtime during delayed execute_code -> SIGTERM deletes it immediately before exit
+    const mcpSig1 = spawnSigServer('sig-state-1');
+    try {
+      await mcpSig1.rpc('initialize', { protocolVersion: '2025-06-18' });
+      mock.state.deletedRuntimes.length = 0;
+      mock.state.execDelayMs = 2000;
+      const execStarted = new Promise((resolve) => {
+        mock.state.onExecStart = resolve;
+      });
+      const runP = mcpSig1.callTool('colab_run_script', { path: sigScript, keep: false }).catch((err) => err);
+      await execStarted;
+      assert.equal(mock.state.runtimes.size, 1);
+      const [ephemeralRt] = [...mock.state.runtimes.keys()];
+
+      const t0 = Date.now();
+      const exitP = new Promise((resolve) => mcpSig1.child.once('exit', (code, signal) => resolve({ code, signal })));
+      sendSig(mcpSig1, 'SIGTERM');
+      const [exitInfo, runOutcome] = await Promise.all([exitP, runP]);
+      const elapsedMs = Date.now() - t0;
+
+      assert.equal(exitInfo.code, 0);
+      assert.ok(elapsedMs < 1500, `expected prompt cleanup exit before 2s execDelay, took ${elapsedMs}ms`);
+      assert.ok(mock.state.deletedRuntimes.includes(ephemeralRt));
+      assert.equal(mock.state.runtimes.size, 0);
+      assert.ok(runOutcome instanceof Error);
+    } finally {
+      mock.state.execDelayMs = 0;
+      mock.state.onExecStart = null;
+      await mcpSig1.close();
+    }
+
+    // B) Mid-create SIGINT -> shuttingDown guard deletes newly created runtime before exit
+    const mcpSig2 = spawnSigServer('sig-state-2');
+    try {
+      await mcpSig2.rpc('initialize', { protocolVersion: '2025-06-18' });
+      mock.state.deletedRuntimes.length = 0;
+      mock.state.createRuntimeDelayMs = 150;
+      const createStarted = new Promise((resolve) => {
+        mock.state.onCreateRuntimeStart = resolve;
+      });
+      const runP2 = mcpSig2.callTool('colab_run_script', { path: sigScript, keep: false }).catch((err) => err);
+      await createStarted;
+      const exitP2 = new Promise((resolve) => mcpSig2.child.once('exit', (code, signal) => resolve({ code, signal })));
+      sendSig(mcpSig2, 'SIGINT');
+      const [exitInfo2, runOutcome2] = await Promise.all([exitP2, runP2]);
+
+      assert.equal(exitInfo2.code, 0);
+      assert.equal(mock.state.deletedRuntimes.length, 1);
+      assert.equal(mock.state.runtimes.size, 0);
+      assert.equal(runOutcome2.isError, true);
+      assert.equal(runOutcome2.structuredContent.ok, false);
+      assert.equal(runOutcome2.structuredContent.error, 'server shutting down');
+    } finally {
+      mock.state.createRuntimeDelayMs = 0;
+      mock.state.onCreateRuntimeStart = null;
+      await mcpSig2.close();
+    }
+  });
+
+  await t.test('21. _map_files fails fast on 403 and _push_dir skips symlink cycles and aliases cleanly', async () => {
+    const helperPath = path.join(ROOT, 'tools', 'colab_drive_helper.py');
+
+    // A) _map_files across 16 tasks where task #0 raises DriveHttpError(403) fails fast and cancels queued tasks
+    const fastFailPy = [
+      'import importlib.util, threading, time',
+      `spec = importlib.util.spec_from_file_location("colab_drive_helper", ${JSON.stringify(helperPath)})`,
+      'h = importlib.util.module_from_spec(spec)',
+      'spec.loader.exec_module(h)',
+      'lock = threading.Lock()',
+      'completed = []',
+      'def worker(idx):',
+      '    if idx == 0:',
+      '        raise h.DriveHttpError("forbidden", status=403)',
+      '    time.sleep(0.25)',
+      '    with lock:',
+      '        completed.append(idx)',
+      '    return idx',
+      't0 = time.monotonic()',
+      'raised = None',
+      'try:',
+      '    h._map_files(worker, list(range(16)))',
+      'except h.DriveHttpError as err:',
+      '    raised = err.status',
+      'elapsed = time.monotonic() - t0',
+      'assert raised == 403, f"expected 403, got {raised}"',
+      'assert elapsed < 0.8, f"expected fast-fail, took {elapsed:.3f}s"',
+      'assert len(completed) < 8, f"expected <8 completed, got {len(completed)}"',
+      'print("MAP_FAST_FAIL_OK")',
+    ].join('\n');
+    const fastFailRes = await runPythonCode(fastFailPy);
+    assert.equal(fastFailRes.code, 0, fastFailRes.stderr);
+    assert.match(fastFailRes.stdout, /MAP_FAST_FAIL_OK/);
+
+    // B) Real end-to-end _push_dir via colab_run_script with checkpoint-100, latest -> checkpoint-100, and cycle -> root
+    const contentRoot = path.join(tmpDir, 'colab-content-symlink');
+    const symRunDir = path.join(contentRoot, 'sym_run');
+    const ckptDir = path.join(symRunDir, 'checkpoint-100');
+    fs.mkdirSync(ckptDir, { recursive: true });
+    const weightsBuf = crypto.randomBytes(4096);
+    const weightsSha = crypto.createHash('sha256').update(weightsBuf).digest('hex');
+    fs.writeFileSync(path.join(ckptDir, 'weights.bin'), weightsBuf);
+
+    const makeDirLink = (target, linkPath) => {
+      try {
+        fs.symlinkSync(target, linkPath, 'dir');
+        return 'symlink';
+      } catch (err) {
+        if (err.code === 'EPERM' && process.platform === 'win32') {
+          try {
+            fs.symlinkSync(target, linkPath, 'junction');
+            return 'junction';
+          } catch (jErr) {
+            if (jErr.code === 'EPERM') return 'eperm';
+            throw jErr;
+          }
+        }
+        if (err.code === 'EPERM') return 'eperm';
+        throw err;
+      }
+    };
+
+    const latestKind = makeDirLink(ckptDir, path.join(symRunDir, 'latest'));
+    const cycleKind = makeDirLink(symRunDir, path.join(ckptDir, 'cycle'));
+
+    if (latestKind !== 'eperm' && cycleKind !== 'eperm') {
+      const noopScript = path.join(tmpDir, 'noop_sym.py');
+      fs.writeFileSync(noopScript, 'print("SYM_READY")\n', 'utf8');
+      mock.state.contentRoot = contentRoot;
+      mock.state.execPythonUserScripts = true;
+      try {
+        const resSym = await mcp.callTool('colab_run_script', {
+          path: noopScript,
+          keep: false,
+          drivePush: [{ remotePath: 'sym_run', drivePath: 'hardening/sym_run' }],
+        });
+        assert.equal(resSym.structuredContent.ok, true);
+        const pushed = resSym.structuredContent.drivePost.pushed[0].files;
+        assert.equal(pushed.length, 1);
+        assert.equal(pushed[0].drivePath, 'hardening/sym_run/checkpoint-100/weights.bin');
+        assert.equal(findMockDrivePath(mock.state.drive, 'hardening/sym_run/latest'), null);
+        assert.equal(findMockDrivePath(mock.state.drive, 'hardening/sym_run/latest/weights.bin'), null);
+        assert.equal(findMockDrivePath(mock.state.drive, 'hardening/sym_run/checkpoint-100/cycle'), null);
+        const uploadedItem = findMockDrivePath(mock.state.drive, 'hardening/sym_run/checkpoint-100/weights.bin');
+        assert.equal(crypto.createHash('sha256').update(uploadedItem.content).digest('hex'), weightsSha);
+      } finally {
+        mock.state.execPythonUserScripts = false;
+        mock.state.contentRoot = null;
+      }
+    }
+
+    // C) Python helper test for alphabetical-before-target symlink priority (a_latest -> z_target) + cycle -> root
+    const aliasDir = path.join(tmpDir, 'py-sym-alias');
+    const zTarget = path.join(aliasDir, 'z_target');
+    const aLatest = path.join(aliasDir, 'a_latest');
+    const zCycle = path.join(zTarget, 'cycle');
+    fs.mkdirSync(zTarget, { recursive: true });
+    fs.writeFileSync(path.join(zTarget, 'model.pt'), Buffer.from('weights-v1', 'utf8'));
+
+    const aliasKind = makeDirLink(zTarget, aLatest);
+    const aliasCycleKind = makeDirLink(aliasDir, zCycle);
+    const needFullPatch = aliasKind === 'eperm' || aliasCycleKind === 'eperm';
+    const needIslinkPatch = needFullPatch || aliasKind === 'junction' || aliasCycleKind === 'junction';
+    if (aliasKind === 'eperm') fs.mkdirSync(aLatest, { recursive: true });
+    if (aliasCycleKind === 'eperm') fs.mkdirSync(zCycle, { recursive: true });
+
+    const aliasPy = [
+      'import importlib.util, os',
+      `spec = importlib.util.spec_from_file_location("colab_drive_helper", ${JSON.stringify(helperPath)})`,
+      'h = importlib.util.module_from_spec(spec)',
+      'spec.loader.exec_module(h)',
+      `alias_dir = ${JSON.stringify(aliasDir)}`,
+      `z_target = ${JSON.stringify(zTarget)}`,
+      `a_latest = ${JSON.stringify(aLatest)}`,
+      `z_cycle = ${JSON.stringify(zCycle)}`,
+      `need_islink_patch = ${needIslinkPatch ? 'True' : 'False'}`,
+      `need_full_patch = ${needFullPatch ? 'True' : 'False'}`,
+      'orig_islink = os.path.islink',
+      'orig_realpath = os.path.realpath',
+      'if need_islink_patch:',
+      '    def fake_islink(p):',
+      '        np = os.path.normcase(os.path.abspath(p))',
+      '        if np in (os.path.normcase(os.path.abspath(a_latest)), os.path.normcase(os.path.abspath(z_cycle))):',
+      '            return True',
+      '        return orig_islink(p)',
+      '    os.path.islink = fake_islink',
+      'if need_full_patch:',
+      '    def fake_realpath(p):',
+      '        np = os.path.normcase(os.path.abspath(p))',
+      '        if np == os.path.normcase(os.path.abspath(a_latest)):',
+      '            return orig_realpath(z_target)',
+      '        if np == os.path.normcase(os.path.abspath(z_cycle)):',
+      '            return orig_realpath(alias_dir)',
+      '        return orig_realpath(p)',
+      '    os.path.realpath = fake_realpath',
+      'uploaded = []',
+      'h._list_files = lambda cfg, q: []',
+      'h._create_folder = lambda cfg, parent_id, name: f"fld-{name}"',
+      'def fake_upload(cfg, local_path, parent_id, name, drive_path, existing_item=None, files_out=None):',
+      '    uploaded.append(drive_path)',
+      '    return {"remotePath": local_path, "drivePath": drive_path, "id": "id-1", "bytes": os.path.getsize(local_path)}',
+      'h._upload_local_file = fake_upload',
+      'try:',
+      '    files_out = []',
+      '    h._push_dir({"token": "t", "api_base": "http://invalid", "upload_base": "http://invalid"}, alias_dir, "root-fld", "run", files_out)',
+      '    assert uploaded == ["run/z_target/model.pt"], f"unexpected uploads: {uploaded}"',
+      '    assert [f["drivePath"] for f in files_out] == ["run/z_target/model.pt"]',
+      '    print("SYMLINK_ALIAS_CYCLE_OK")',
+      'finally:',
+      '    os.path.islink = orig_islink',
+      '    os.path.realpath = orig_realpath',
+    ].join('\n');
+    const aliasRes = await runPythonCode(aliasPy);
+    assert.equal(aliasRes.code, 0, aliasRes.stderr);
+    assert.match(aliasRes.stdout, /SYMLINK_ALIAS_CYCLE_OK/);
   });
 });

@@ -1,6 +1,6 @@
 """Pure-stdlib Google Drive v3 sync helper executed inside an isolated Colab namespace."""
 
-import base64, concurrent.futures, http.client, json, mimetypes, os, re, time, urllib.error, urllib.parse, urllib.request, uuid
+import base64, concurrent.futures, http.client, json, mimetypes, os, re, threading, time, urllib.error, urllib.parse, urllib.request, uuid
 
 DEFAULT_API_BASE = "https://www.googleapis.com/drive/v3"
 DEFAULT_UPLOAD_BASE = "https://www.googleapis.com/upload/drive/v3"
@@ -170,13 +170,81 @@ def _map_files(fn, tasks):
         return []
     if len(task_list) == 1:
         return [fn(task_list[0])]
-    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-        return list(pool.map(fn, task_list))
+
+    stop = threading.Event()
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=4)
+    results = {}
+    completed_cleanly = False
+
+    def _run(task):
+        if stop.is_set():
+            return None
+        return fn(task)
+
+    try:
+        fut_to_idx = {pool.submit(_run, task): idx for idx, task in enumerate(task_list)}
+        for fut in concurrent.futures.as_completed(fut_to_idx):
+            idx = fut_to_idx[fut]
+            try:
+                results[idx] = fut.result()
+            except BaseException:
+                stop.set()
+                for pending in fut_to_idx:
+                    pending.cancel()
+                raise
+        completed_cleanly = True
+    finally:
+        pool.shutdown(wait=completed_cleanly, cancel_futures=not completed_cleanly)
+
+    return [results[i] for i in range(len(task_list))]
 
 
 def _parse_range_next_offset(hdrs):
     m = re.search(r"bytes=0-(\d+)", (hdrs or {}).get("range", ""), re.IGNORECASE)
     return int(m.group(1)) + 1 if m else None
+
+
+def _query_resumable_offset(cfg, session_uri, total_size, name, offset, err_count, session_try, last_err=None):
+    """Query Drive upload session offset via Content-Range: bytes */<total> after unconfirmed or failed chunk PUT."""
+    while True:
+        err_count += 1
+        if err_count > 5:
+            raise RuntimeError(f"Drive resumable upload stalled for {name} at offset {offset}") from last_err
+        time.sleep(0.5 * err_count)
+        try:
+            q_status, q_hdrs, q_raw = _request(
+                cfg,
+                "PUT",
+                session_uri,
+                headers={"Content-Length": "0", "Content-Range": f"bytes */{total_size}"},
+                data=b"",
+                allow_308=True,
+                max_attempts=1,
+            )
+        except RuntimeError as q_err:
+            q_err_status = getattr(q_err, "status", None)
+            if q_err_status == 410:
+                if session_try == 0:
+                    return "restart", session_uri, offset, err_count, None
+                raise
+            if q_err_status in RETRY_CODES or q_err_status is None:
+                last_err = q_err
+                continue
+            raise
+        if q_status in (200, 201):
+            return "done", session_uri, offset, err_count, (json.loads(q_raw.decode("utf-8")) if q_raw else {})
+        if q_status == 410:
+            if session_try == 0:
+                return "restart", session_uri, offset, err_count, None
+            raise DriveHttpError(_scrub(f"Drive HTTP 410 PUT {session_uri.split('?')[0]}", cfg["token"]), status=410)
+        if q_status == 308:
+            if q_hdrs.get("location"):
+                session_uri = urllib.parse.urljoin(session_uri, q_hdrs["location"])
+            q_next = _parse_range_next_offset(q_hdrs)
+            if q_next is not None and q_next > offset:
+                return "retry", session_uri, q_next, 0, None
+            return "retry", session_uri, (q_next if q_next is not None else 0), err_count, None
+        return "done", session_uri, offset, err_count, (json.loads(q_raw.decode("utf-8")) if q_raw else {})
 
 
 def _resumable_upload(cfg, parent_id, name, total_size, read_slice, mime_type=None, existing_item=_UNSET):
@@ -227,6 +295,7 @@ def _resumable_upload(cfg, parent_id, name, total_size, read_slice, mime_type=No
                 "Content-Length": str(len(chunk)),
                 "Content-Range": f"bytes {offset}-{end}/{total_size}",
             }
+            last_err = None
             try:
                 status, resp_put_hdrs, raw = _request(
                     cfg, "PUT", session_uri, headers=put_hdrs, data=chunk, allow_308=True, max_attempts=1
@@ -240,62 +309,32 @@ def _resumable_upload(cfg, parent_id, name, total_size, read_slice, mime_type=No
                     raise
                 if err_status not in RETRY_CODES and err_status is not None:
                     raise
-                while True:
-                    err_count += 1
-                    if err_count > 5:
-                        raise
-                    time.sleep(0.5 * err_count)
-                    try:
-                        q_status, q_hdrs, q_raw = _request(
-                            cfg,
-                            "PUT",
-                            session_uri,
-                            headers={"Content-Length": "0", "Content-Range": f"bytes */{total_size}"},
-                            data=b"",
-                            allow_308=True,
-                            max_attempts=1,
-                        )
-                    except RuntimeError as q_err:
-                        q_err_status = getattr(q_err, "status", None)
-                        if q_err_status == 410:
-                            if session_try == 0:
-                                restart_session = True
-                                break
-                            raise
-                        if q_err_status in RETRY_CODES or q_err_status is None:
-                            continue
-                        raise
-                    if q_status in (200, 201):
-                        return json.loads(q_raw.decode("utf-8")) if q_raw else {}
-                    if q_status == 308:
-                        if q_hdrs.get("location"):
-                            session_uri = urllib.parse.urljoin(session_uri, q_hdrs["location"])
-                        next_offset = _parse_range_next_offset(q_hdrs)
-                        offset = next_offset if next_offset is not None else 0
+                last_err = err
+            else:
+                if status == 308:
+                    if resp_put_hdrs.get("location"):
+                        session_uri = urllib.parse.urljoin(session_uri, resp_put_hdrs["location"])
+                    next_offset = _parse_range_next_offset(resp_put_hdrs)
+                    if next_offset is not None and next_offset > offset:
+                        err_count = 0
+                        offset = next_offset
+                        continue
+                elif status == 410:
+                    if session_try == 0:
+                        restart_session = True
                         break
-                    return json.loads(q_raw.decode("utf-8")) if q_raw else {}
-                if restart_session:
-                    break
-                continue
-
-            if status == 308:
-                if resp_put_hdrs.get("location"):
-                    session_uri = urllib.parse.urljoin(session_uri, resp_put_hdrs["location"])
-                next_offset = _parse_range_next_offset(resp_put_hdrs)
-                if next_offset is None:
-                    err_count = 0
-                    offset += len(chunk)
-                elif next_offset > offset:
-                    err_count = 0
-                    offset = next_offset
+                    raise DriveHttpError(_scrub(f"Drive HTTP 410 PUT {session_uri.split('?')[0]}", cfg["token"]), status=410)
                 else:
-                    err_count += 1
-                    if err_count > 5:
-                        raise RuntimeError(f"Drive resumable upload stalled for {name} at offset {offset}")
-                    time.sleep(0.5 * err_count)
-                    offset = next_offset
-                continue
-            return json.loads(raw.decode("utf-8")) if raw else {}
+                    return json.loads(raw.decode("utf-8")) if raw else {}
+
+            action, session_uri, offset, err_count, meta = _query_resumable_offset(
+                cfg, session_uri, total_size, name, offset, err_count, session_try, last_err=last_err
+            )
+            if action == "done":
+                return meta
+            if action == "restart":
+                restart_session = True
+                break
 
         if restart_session:
             continue
@@ -372,7 +411,9 @@ def _upload_local_file(cfg, local_path, parent_id, name, drive_path, existing_it
     return entry
 
 
-def _collect_push_tasks(cfg, local_dir, folder_id, drive_prefix, tasks_out, is_new_folder=False):
+def _collect_push_tasks(cfg, local_dir, folder_id, drive_prefix, tasks_out, is_new_folder=False, visited_dirs=None):
+    if visited_dirs is None:
+        visited_dirs = {os.path.realpath(local_dir)}
     folder_map, file_map = {}, {}
     if not is_new_folder:
         for child in _list_files(cfg, f"'{_escape_q(folder_id)}' in parents and trashed = false"):
@@ -384,16 +425,29 @@ def _collect_push_tasks(cfg, local_dir, folder_id, drive_prefix, tasks_out, is_n
             else:
                 file_map.setdefault(cname, child)
 
-    for name in sorted(os.listdir(local_dir)):
+    entries = sorted(os.listdir(local_dir), key=lambda n: (os.path.islink(os.path.join(local_dir, n)), n))
+    for name in entries:
         full, cdrive = os.path.join(local_dir, name), f"{drive_prefix}/{name}"
         if os.path.isdir(full):
+            real_sub = os.path.realpath(full)
+            if real_sub in visited_dirs:
+                continue
+            visited_dirs.add(real_sub)
             sub_id = folder_map.get(name)
             created_here = False
             if not sub_id:
                 sub_id = _create_folder(cfg, folder_id, name)
                 folder_map[name] = sub_id
                 created_here = True
-            _collect_push_tasks(cfg, full, sub_id, cdrive, tasks_out, is_new_folder=created_here)
+            _collect_push_tasks(
+                cfg,
+                full,
+                sub_id,
+                cdrive,
+                tasks_out,
+                is_new_folder=created_here,
+                visited_dirs=visited_dirs,
+            )
         elif os.path.isfile(full):
             existing = file_map.get(name)
             if existing is None and name in folder_map:
@@ -405,7 +459,8 @@ def _push_dir(cfg, local_dir, folder_id, drive_prefix, files_out):
     if not mimetypes.inited:
         mimetypes.init()
     tasks = []
-    _collect_push_tasks(cfg, local_dir, folder_id, drive_prefix, tasks)
+    visited_dirs = {os.path.realpath(local_dir)}
+    _collect_push_tasks(cfg, local_dir, folder_id, drive_prefix, tasks, visited_dirs=visited_dirs)
     files_out.extend(_map_files(lambda t: _upload_local_file(cfg, t[0], t[1], t[2], t[3], existing_item=t[4]), tasks))
     files_out.sort(key=lambda x: x["drivePath"])
 

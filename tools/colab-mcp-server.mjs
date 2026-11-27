@@ -57,6 +57,21 @@ function forgetRuntime(targetName) {
   saveState(s);
 }
 
+let stateLock = Promise.resolve();
+function withStateLock(fn) {
+  const next = stateLock.then(fn, fn);
+  stateLock = next.catch(() => {});
+  return next;
+}
+
+const activeEphemeralRuntimes = new Set();
+let shuttingDown = false;
+
+async function deleteEphemeralRuntimeOnce(rt) {
+  if (!rt || !activeEphemeralRuntimes.delete(rt)) return;
+  await client.callTool('delete_runtime', { name: rt }, 8_000).catch(() => {});
+}
+
 /** Insert `import os` + `os.environ` assignments after leading comments, docstrings, and `__future__` imports. */
 function injectEnvVars(code, env) {
   const entries = env && typeof env === 'object' ? Object.entries(env) : [];
@@ -143,43 +158,45 @@ async function createRuntimeForSpec(spec) {
 }
 
 async function ensureManagedRuntime(spec = 'gpu_t4', { replaceExisting = true } = {}) {
-  if (!SPECS[spec]) {
-    throw new Error(`unknown spec '${spec}'; valid options: ${Object.keys(SPECS).join(', ')}`);
-  }
-  const st = loadState();
-  let previousRuntime;
-  let replacedRuntime;
-  let previousRuntimeDeleted;
-  if (st.runtime && Date.now() - (st.at || 0) < RUNTIME_TTL_MS) {
-    if (st.spec === spec) {
-      if (await isRuntimeAlive(st.runtime)) {
-        return { ok: true, runtime: st.runtime, spec, reused: true };
-      }
-      forgetRuntime(st.runtime);
-    } else if (replaceExisting) {
-      await client.callTool('delete_runtime', { name: st.runtime }).catch(() => {});
-      forgetRuntime(st.runtime);
-      replacedRuntime = st.runtime;
-      previousRuntimeDeleted = true;
-    } else {
-      previousRuntime = st.runtime;
-      previousRuntimeDeleted = false;
+  return withStateLock(async () => {
+    if (!SPECS[spec]) {
+      throw new Error(`unknown spec '${spec}'; valid options: ${Object.keys(SPECS).join(', ')}`);
     }
-  }
+    const st = loadState();
+    let previousRuntime;
+    let replacedRuntime;
+    let previousRuntimeDeleted;
+    if (st.runtime && Date.now() - (st.at || 0) < RUNTIME_TTL_MS) {
+      if (st.spec === spec) {
+        if (await isRuntimeAlive(st.runtime)) {
+          return { ok: true, runtime: st.runtime, spec, reused: true };
+        }
+        forgetRuntime(st.runtime);
+      } else if (replaceExisting) {
+        await client.callTool('delete_runtime', { name: st.runtime }).catch(() => {});
+        forgetRuntime(st.runtime);
+        replacedRuntime = st.runtime;
+        previousRuntimeDeleted = true;
+      } else {
+        previousRuntime = st.runtime;
+        previousRuntimeDeleted = false;
+      }
+    }
 
-  const created = await createRuntimeForSpec(spec);
-  if (!created.ok) return created;
-  const { runtime } = created;
+    const created = await createRuntimeForSpec(spec);
+    if (!created.ok) return created;
+    const { runtime } = created;
 
-  saveState({ runtime, spec, at: Date.now() });
-  return {
-    ok: true,
-    runtime,
-    spec,
-    reused: false,
-    ...(replacedRuntime ? { replacedRuntime, previousRuntimeDeleted } : {}),
-    ...(previousRuntime ? { previousRuntime, previousRuntimeDeleted } : {}),
-  };
+    saveState({ runtime, spec, at: Date.now() });
+    return {
+      ok: true,
+      runtime,
+      spec,
+      reused: false,
+      ...(replacedRuntime ? { replacedRuntime, previousRuntimeDeleted } : {}),
+      ...(previousRuntime ? { previousRuntime, previousRuntimeDeleted } : {}),
+    };
+  });
 }
 
 function resolveRuntimeArg(runtime) {
@@ -432,11 +449,17 @@ const tools = {
         reused = ensured.reused;
         shouldDeleteRuntime = false;
       } else {
+        if (shuttingDown) return { ok: false, error: 'server shutting down' };
         const created = await createRuntimeForSpec(spec);
         if (!created.ok) return created;
         targetRuntime = created.runtime;
         reused = false;
         shouldDeleteRuntime = true;
+        activeEphemeralRuntimes.add(targetRuntime);
+        if (shuttingDown) {
+          await deleteEphemeralRuntimeOnce(targetRuntime);
+          return { ok: false, error: 'server shutting down' };
+        }
       }
       const retries = Math.min(36, Math.max(0, Number.isFinite(Number(maxReattach)) ? Math.trunc(Number(maxReattach)) : 6));
       const execId = executionId || randomUUID();
@@ -517,7 +540,7 @@ const tools = {
           await client.callTool('delete_session', { name: session }).catch(() => {});
         }
         if (shouldDeleteRuntime && targetRuntime) {
-          await client.callTool('delete_runtime', { name: targetRuntime }).catch(() => {});
+          await deleteEphemeralRuntimeOnce(targetRuntime);
         }
       }
     },
@@ -584,11 +607,18 @@ const tools = {
       },
     },
     handler: async ({ runtime } = {}) => {
-      const target = runtime ? normalizeRuntimeName(runtime) : loadState().runtime;
-      if (!target) return { ok: false, error: 'no runtime specified and no kept runtime cached' };
-      const r = await client.callTool('delete_runtime', { name: target });
-      if (!r.isError) forgetRuntime(target);
-      return { ok: !r.isError, runtime: target, detail: r.text || 'deleted' };
+      const deleteAndForget = async (target) => {
+        const r = await client.callTool('delete_runtime', { name: target });
+        if (!r.isError) forgetRuntime(target);
+        return { ok: !r.isError, runtime: target, detail: r.text || 'deleted' };
+      };
+      const explicitTarget = normalizeRuntimeName(runtime);
+      if (explicitTarget) return deleteAndForget(explicitTarget);
+      return withStateLock(async () => {
+        const cachedTarget = loadState().runtime;
+        if (!cachedTarget) return { ok: false, error: 'no runtime specified and no kept runtime cached' };
+        return deleteAndForget(cachedTarget);
+      });
     },
   },
 };
@@ -694,17 +724,29 @@ process.stdin.on('data', (chunk) => {
   }
 });
 
-let shuttingDown = false;
+function exitAfterSettled(promises, timeoutMs) {
+  const timer = setTimeout(() => process.exit(0), timeoutMs);
+  timer.unref();
+  Promise.allSettled(promises).finally(() => {
+    clearTimeout(timer);
+    process.exit(0);
+  });
+}
+
 for (const sig of ['SIGINT', 'SIGTERM']) {
   process.on(sig, () => {
     if (shuttingDown) return;
     shuttingDown = true;
-    const timer = setTimeout(() => process.exit(0), 2000);
-    timer.unref();
-    Promise.allSettled([...inFlight]).finally(() => {
-      clearTimeout(timer);
-      process.exit(0);
-    });
+    if (activeEphemeralRuntimes.size > 0) {
+      const rawMs = Number(process.env.COLAB_SHUTDOWN_TIMEOUT_MS ?? '5000');
+      const timeoutMs = Math.max(200, Number.isFinite(rawMs) ? rawMs : 5000);
+      exitAfterSettled(
+        [...activeEphemeralRuntimes].map((rt) => deleteEphemeralRuntimeOnce(rt)),
+        timeoutMs
+      );
+    } else {
+      exitAfterSettled([...inFlight], 2000);
+    }
   });
 }
 
