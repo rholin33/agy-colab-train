@@ -87,6 +87,10 @@ def _request(cfg, method, url, headers=None, data=None, allow_308=False, stream_
                         while chunk := resp.read(CHUNK_SIZE):
                             fh.write(chunk)
                             total += len(chunk)
+                    content_encoding = (resp_hdrs.get("content-encoding") or "").strip()
+                    content_length = (resp_hdrs.get("content-length") or "").strip()
+                    if not content_encoding and content_length.isdigit() and total != int(content_length):
+                        raise http.client.IncompleteRead(b"", expected=int(content_length) - total)
                     os.replace(part, stream_to)
                     part = None
                     return resp.status, resp_hdrs, total
@@ -327,11 +331,11 @@ def _resumable_upload(cfg, parent_id, name, total_size, read_slice, mime_type=No
                 else:
                     return json.loads(raw.decode("utf-8")) if raw else {}
 
-            action, session_uri, offset, err_count, meta = _query_resumable_offset(
+            action, session_uri, offset, err_count, done_meta = _query_resumable_offset(
                 cfg, session_uri, total_size, name, offset, err_count, session_try, last_err=last_err
             )
             if action == "done":
-                return meta
+                return done_meta
             if action == "restart":
                 restart_session = True
                 break

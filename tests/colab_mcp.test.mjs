@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { createColabClient } from '../tools/colab_client.mjs';
+import { SPECS, createColabClient, findGcloud, formatSpecKey } from '../tools/colab_client.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, '..');
@@ -77,6 +77,10 @@ function createMockDriveState() {
     dropRangeOn308Mode: null,
     failChunkPut503Once: false,
     failChunkPut410Once: false,
+    failOffsetQuery410Once: false,
+    postInitMetas: [],
+    truncateMediaAttempts: 0,
+    mediaGetAttempts: 0,
     offsetQueryCount: 0,
     chunkPutRanges: [],
     transferDelayMs: 0,
@@ -210,6 +214,7 @@ async function handleMockDriveRequest(state, req, res, url, rawBody, origin) {
       return true;
     }
     if (url.searchParams.get('alt') === 'media') {
+      drive.mediaGetAttempts += 1;
       if (drive.transferDelayMs > 0) {
         drive.activeTransfers += 1;
         drive.peakActiveTransfers = Math.max(drive.peakActiveTransfers, drive.activeTransfers);
@@ -219,7 +224,25 @@ async function handleMockDriveRequest(state, req, res, url, rawBody, origin) {
           drive.activeTransfers -= 1;
         }
       }
-      res.writeHead(200, { 'content-type': 'application/octet-stream' });
+      if (drive.truncateMediaAttempts > 0) {
+        drive.truncateMediaAttempts -= 1;
+        res.writeHead(200, {
+          'content-type': 'application/octet-stream',
+          'content-length': String(item.content.length),
+        });
+        const truncated = item.content.subarray(0, Math.min(256, item.content.length));
+        res.write(truncated, () => {
+          setTimeout(() => {
+            const sock = res.socket || req.socket;
+            if (sock && !sock.destroyed) sock.destroy();
+          }, 15);
+        });
+        return true;
+      }
+      res.writeHead(200, {
+        'content-type': 'application/octet-stream',
+        'content-length': String(item.content.length),
+      });
       res.end(item.content);
       return true;
     }
@@ -230,7 +253,34 @@ async function handleMockDriveRequest(state, req, res, url, rawBody, origin) {
 
   const uploadInitM = url.pathname.match(/^\/upload\/drive\/v3\/files(?:\/([^/]+))?$/);
   if (uploadInitM && (req.method === 'POST' || req.method === 'PATCH') && url.searchParams.get('uploadType') === 'resumable') {
-    const meta = JSON.parse(rawBody.toString('utf8'));
+    let meta;
+    try {
+      meta = rawBody.length ? JSON.parse(rawBody.toString('utf8')) : null;
+    } catch {
+      res.writeHead(400, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: { code: 400, message: 'invalid JSON metadata' } }));
+      return true;
+    }
+    if (req.method === 'POST') {
+      if (
+        !meta ||
+        typeof meta !== 'object' ||
+        typeof meta.name !== 'string' ||
+        !meta.name ||
+        !Array.isArray(meta.parents) ||
+        meta.parents.length === 0 ||
+        meta.parents.some((p) => typeof p !== 'string' || !p)
+      ) {
+        res.writeHead(400, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: { code: 400, message: 'POST resumable init requires name and non-empty parents' } }));
+        return true;
+      }
+      drive.postInitMetas.push({ name: meta.name, parents: [...meta.parents], mimeType: meta.mimeType });
+    } else if (!meta || typeof meta !== 'object') {
+      res.writeHead(400, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: { code: 400, message: 'PATCH resumable init requires JSON object metadata' } }));
+      return true;
+    }
     const expectedLength = Number(req.headers['x-upload-content-length'] ?? '0');
     const fileId = uploadInitM[1] ? decodeURIComponent(uploadInitM[1]) : null;
     if (req.method === 'PATCH' && (!fileId || !drive.items.has(fileId))) {
@@ -293,6 +343,14 @@ async function handleMockDriveRequest(state, req, res, url, rawBody, origin) {
       if (Number(queryM[1]) !== sess.expectedLength) {
         res.writeHead(400);
         res.end(`bad Content-Range query: ${contentRange}`);
+        return true;
+      }
+      if (drive.failOffsetQuery410Once) {
+        drive.failOffsetQuery410Once = false;
+        drive.saw410 = true;
+        drive.uploads.delete(sessionPutM[1]);
+        res.writeHead(410, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: { code: 410, message: 'upload session expired during offset query' } }));
         return true;
       }
       if (sess.completedMeta) {
@@ -403,15 +461,19 @@ function startMockColabServer() {
     activeSessionId: 'mcp-ses-1',
     nextRt: 1,
     runtimes: new Map(),
+    createdRuntimes: [],
     sessions: new Map(),
     files: new Map(), // relPath -> Buffer
     deletedSessions: [],
     deletedRuntimes: [],
     deletedContentsPaths: [],
     execCalls: [],
+    runtimeSpecs: null,
+    subscriptionTier: null,
     failFirstAuthCount: 0,
     failStaleSessionOnce: false,
     failCreateRuntimeOnce: false,
+    failDeleteRuntimeOnce: false,
     createRuntimeDelayMs: 0,
     onCreateRuntimeStart: null,
     execTransientFailuresBeforeOk: 0,
@@ -419,6 +481,8 @@ function startMockColabServer() {
     execDelayMs: 0,
     onExecStart: null,
     disableFilesDownload: false,
+    filesDownloadMode: 'normal',
+    contentsDownloadMode: 'normal',
     sseForNextExec: false,
     execPythonUserScripts: false,
     failAfterWriteOnChunk2Once: false,
@@ -485,10 +549,28 @@ function startMockColabServer() {
           };
 
           if (toolName === 'list_runtime_specs') {
+            if (Array.isArray(state.runtimeSpecs)) {
+              sendResult({
+                content: [{ type: 'text', text: JSON.stringify({ runtimeSpecs: state.runtimeSpecs }) }],
+                structuredContent: { runtimeSpecs: state.runtimeSpecs },
+              });
+              return;
+            }
             sendResult({
               content: [{ type: 'text', text: '{"specs":["gpu_t4","gpu_a100"]}' }],
               structuredContent: { specs: [{ accelerator: 'T4', eligible: true }] },
             });
+            return;
+          }
+          if (toolName === 'get_subscription') {
+            if (state.subscriptionTier) {
+              sendResult({
+                content: [{ type: 'text', text: JSON.stringify({ tier: state.subscriptionTier }) }],
+                structuredContent: { tier: state.subscriptionTier },
+              });
+              return;
+            }
+            sendResult({ content: [{ type: 'text', text: 'subscription unavailable' }], isError: true });
             return;
           }
           if (toolName === 'create_runtime') {
@@ -507,6 +589,7 @@ function startMockColabServer() {
             }
             const name = `runtimes/rt-${state.nextRt++}`;
             state.runtimes.set(name, { name, spec: args.runtime?.runtimeSpec });
+            state.createdRuntimes.push({ name, runtimeSpec: args.runtime?.runtimeSpec });
             sendResult({ content: [{ type: 'text', text: name }], structuredContent: { name } });
             return;
           }
@@ -531,6 +614,11 @@ function startMockColabServer() {
             return;
           }
           if (toolName === 'delete_runtime') {
+            if (state.failDeleteRuntimeOnce) {
+              state.failDeleteRuntimeOnce = false;
+              sendResult({ content: [{ type: 'text', text: 'delete failed' }], isError: true });
+              return;
+            }
             state.runtimes.delete(args.name);
             state.deletedRuntimes.push(args.name);
             sendResult({ content: [{ type: 'text', text: 'deleted' }] });
@@ -695,10 +783,31 @@ function startMockColabServer() {
           return;
         }
         if (req.method === 'GET') {
+          if (state.contentsDownloadMode === 'fail_500') {
+            res.writeHead(500, { 'content-type': 'text/plain' });
+            res.end('simulated contents failure');
+            return;
+          }
           const buf = state.files.get(rel);
           if (!buf) {
             res.writeHead(404);
             res.end('not found');
+            return;
+          }
+          if (state.contentsDownloadMode === 'truncate_with_cl') {
+            const payloadBuf = Buffer.from(JSON.stringify({ format: 'base64', content: buf.toString('base64') }), 'utf8');
+            const totalLen = Math.max(4096, payloadBuf.length);
+            const partial = payloadBuf.length >= 512 ? payloadBuf.subarray(0, 512) : Buffer.alloc(512, 0x7b);
+            res.writeHead(200, {
+              'content-type': 'application/json',
+              'content-length': String(totalLen),
+            });
+            res.write(partial, () => {
+              setTimeout(() => {
+                const sock = res.socket || req.socket;
+                if (sock && !sock.destroyed) sock.destroy();
+              }, 15);
+            });
             return;
           }
           res.writeHead(200, { 'content-type': 'application/json' });
@@ -720,7 +829,36 @@ function startMockColabServer() {
           res.end('not found');
           return;
         }
-        res.writeHead(200, { 'content-type': 'application/octet-stream' });
+        if (state.filesDownloadMode === 'truncate_with_cl') {
+          const totalLen = Math.max(4096, buf.length);
+          const partial = buf.length >= 512 ? buf.subarray(0, 512) : Buffer.alloc(512, 0xaa);
+          res.writeHead(200, {
+            'content-type': 'application/octet-stream',
+            'content-length': String(totalLen),
+          });
+          res.write(partial, () => {
+            setTimeout(() => {
+              const sock = res.socket || req.socket;
+              if (sock && !sock.destroyed) sock.destroy();
+            }, 15);
+          });
+          return;
+        }
+        if (state.filesDownloadMode === 'truncate_chunked') {
+          const partial = buf.length >= 512 ? buf.subarray(0, 512) : Buffer.alloc(512, 0xbb);
+          res.writeHead(200, { 'content-type': 'application/octet-stream' });
+          res.write(partial, () => {
+            setTimeout(() => {
+              const sock = res.socket || req.socket;
+              if (sock && !sock.destroyed) sock.destroy();
+            }, 15);
+          });
+          return;
+        }
+        res.writeHead(200, {
+          'content-type': 'application/octet-stream',
+          'content-length': String(buf.length),
+        });
         res.end(buf);
         return;
       }
@@ -2076,17 +2214,17 @@ test('agy-colab-train MCP server full offline suite', async (t) => {
       );
     }
 
-    const spawnSigServer = (subDirName) => {
+    const spawnSigServer = (subDirName, extraEnv = {}) => {
       const sDir = path.join(tmpDir, subDirName);
       if (process.platform === 'win32') {
         return startMcpProcess(
           mock.url,
           sDir,
-          { COLAB_TEST_SERVER_PATH: SERVER_PATH },
+          { COLAB_TEST_SERVER_PATH: SERVER_PATH, ...extraEnv },
           { scriptPath: sigWrapper, stdio: ['pipe', 'pipe', 'pipe', 'ipc'] }
         );
       }
-      return startMcpProcess(mock.url, sDir);
+      return startMcpProcess(mock.url, sDir, extraEnv);
     };
 
     const sendSig = (proc, sig) => {
@@ -2150,6 +2288,51 @@ test('agy-colab-train MCP server full offline suite', async (t) => {
       mock.state.createRuntimeDelayMs = 0;
       mock.state.onCreateRuntimeStart = null;
       await mcpSig2.close();
+    }
+
+    // C) Concurrent active execute_code + mid-create SIGTERM cleans up BOTH runtimes before exit
+    const mcpSig3 = spawnSigServer('sig-state-3', { COLAB_SHUTDOWN_TIMEOUT_MS: '3000' });
+    try {
+      await mcpSig3.rpc('initialize', { protocolVersion: '2025-06-18' });
+      mock.state.deletedRuntimes.length = 0;
+      mock.state.execDelayMs = 2500;
+      mock.state.createRuntimeDelayMs = 0;
+      const execStarted3 = new Promise((resolve) => {
+        mock.state.onExecStart = resolve;
+      });
+      const runActiveP = mcpSig3.callTool('colab_run_script', { path: sigScript, keep: false }).catch((err) => err);
+      await execStarted3;
+      assert.equal(mock.state.runtimes.size, 1);
+      const [activeRt3] = [...mock.state.runtimes.keys()];
+
+      mock.state.createRuntimeDelayMs = 400;
+      const createStarted3 = new Promise((resolve) => {
+        mock.state.onCreateRuntimeStart = resolve;
+      });
+      const runMidCreateP = mcpSig3.callTool('colab_run_script', { path: sigScript, keep: false }).catch((err) => err);
+      await createStarted3;
+
+      const t0 = Date.now();
+      const exitP3 = new Promise((resolve) => mcpSig3.child.once('exit', (code, signal) => resolve({ code, signal })));
+      sendSig(mcpSig3, 'SIGTERM');
+      const [exitInfo3, activeOutcome, midCreateOutcome] = await Promise.all([exitP3, runActiveP, runMidCreateP]);
+      const elapsedMs3 = Date.now() - t0;
+
+      assert.equal(exitInfo3.code, 0);
+      assert.ok(elapsedMs3 < 2000, `expected concurrent active+mid-create cleanup before 2.5s execDelay, took ${elapsedMs3}ms`);
+      assert.equal(mock.state.deletedRuntimes.length, 2);
+      assert.ok(mock.state.deletedRuntimes.includes(activeRt3));
+      assert.equal(mock.state.runtimes.size, 0);
+      assert.ok(activeOutcome instanceof Error);
+      assert.equal(midCreateOutcome.isError, true);
+      assert.equal(midCreateOutcome.structuredContent.ok, false);
+      assert.equal(midCreateOutcome.structuredContent.error, 'server shutting down');
+    } finally {
+      mock.state.execDelayMs = 0;
+      mock.state.createRuntimeDelayMs = 0;
+      mock.state.onExecStart = null;
+      mock.state.onCreateRuntimeStart = null;
+      await mcpSig3.close();
     }
   });
 
@@ -2308,5 +2491,412 @@ test('agy-colab-train MCP server full offline suite', async (t) => {
     const aliasRes = await runPythonCode(aliasPy);
     assert.equal(aliasRes.code, 0, aliasRes.stderr);
     assert.match(aliasRes.stdout, /SYMLINK_ALIAS_CYCLE_OK/);
+  });
+
+  await t.test('22. Drive 410 via _query_resumable_offset preserves POST metadata (name & parents) across session restart', async () => {
+    const postRaw = (targetUrl, bodyObj) =>
+      new Promise((resolve, reject) => {
+        const u = new URL(targetUrl);
+        const body = JSON.stringify(bodyObj);
+        const req = http.request(
+          {
+            hostname: u.hostname,
+            port: Number(u.port),
+            path: `${u.pathname}${u.search}`,
+            method: 'POST',
+            headers: {
+              authorization: 'Bearer mock-adc-token',
+              'x-goog-user-project': 'test-proj',
+              'content-type': 'application/json',
+              'content-length': Buffer.byteLength(body),
+            },
+          },
+          (res) => {
+            const chunks = [];
+            res.on('data', (d) => chunks.push(d));
+            res.on('end', () => resolve({ status: res.statusCode, body: Buffer.concat(chunks).toString('utf8') }));
+          }
+        );
+        req.on('error', reject);
+        req.write(body);
+        req.end();
+      });
+
+    // Validate mock POST /upload/drive/v3/files guard rejects missing/empty name or parents with HTTP 400
+    const badNoParents = await postRaw(`${mock.driveUploadBase}/files?uploadType=resumable`, { name: 'bad.bin' });
+    assert.equal(badNoParents.status, 400);
+    const badEmptyParents = await postRaw(`${mock.driveUploadBase}/files?uploadType=resumable`, {
+      name: 'bad.bin',
+      parents: [],
+    });
+    assert.equal(badEmptyParents.status, 400);
+    const badNoName = await postRaw(`${mock.driveUploadBase}/files?uploadType=resumable`, { parents: ['root'] });
+    assert.equal(badNoName.status, 400);
+
+    const contentRoot = path.join(tmpDir, 'colab-content-query410');
+    fs.mkdirSync(contentRoot, { recursive: true });
+    mock.state.contentRoot = contentRoot;
+    mock.state.execPythonUserScripts = true;
+    const drive = mock.state.drive;
+    drive.pageSizeLimit = 1000;
+    drive.headerViolations.length = 0;
+
+    const sha256 = (buf) => crypto.createHash('sha256').update(buf).digest('hex');
+    const payloadBuf = crypto.randomBytes(9 * 1024 * 1024 + 37);
+    const payloadSha = sha256(payloadBuf);
+    fs.writeFileSync(path.join(contentRoot, 'restart_via_query.bin'), payloadBuf);
+
+    const noopScript = path.join(tmpDir, 'noop_query410.py');
+    fs.writeFileSync(noopScript, 'print("QUERY410_READY")\n', 'utf8');
+
+    try {
+      drive.postInitMetas.length = 0;
+      drive.failChunkPut503Once = true;
+      drive.failOffsetQuery410Once = true;
+      drive.sawOffsetQuery = false;
+      drive.saw410 = false;
+      drive.offsetQueryCount = 0;
+
+      const res = await mcp.callTool('colab_run_script', {
+        path: noopScript,
+        keep: false,
+        drivePush: [{ remotePath: 'restart_via_query.bin', drivePath: 'hardening/query410/restart_via_query.bin' }],
+      });
+
+      assert.equal(res.structuredContent.ok, true);
+      assert.equal(drive.failChunkPut503Once, false);
+      assert.equal(drive.failOffsetQuery410Once, false);
+      assert.equal(drive.sawOffsetQuery, true);
+      assert.equal(drive.saw410, true);
+      assert.equal(drive.offsetQueryCount, 1);
+
+      const targetFolder = findMockDrivePath(drive, 'hardening/query410');
+      assert.ok(targetFolder);
+      assert.equal(drive.postInitMetas.length, 2);
+      for (const initMeta of drive.postInitMetas) {
+        assert.equal(initMeta.name, 'restart_via_query.bin');
+        assert.deepEqual(initMeta.parents, [targetFolder.id]);
+      }
+
+      const uploaded = findMockDrivePath(drive, 'hardening/query410/restart_via_query.bin');
+      assert.ok(uploaded);
+      assert.equal(uploaded.parentId, targetFolder.id);
+      assert.equal(res.structuredContent.drivePost.pushed[0].files[0].id, uploaded.id);
+      assert.equal(sha256(uploaded.content), payloadSha);
+      assert.equal(drive.headerViolations.length, 0);
+      assert.equal(mock.state.runtimes.size, 0);
+    } finally {
+      drive.failChunkPut503Once = false;
+      drive.failOffsetQuery410Once = false;
+      mock.state.execPythonUserScripts = false;
+      mock.state.contentRoot = null;
+    }
+  });
+
+  await t.test('23. streaming download truncation rejection and zero leaked .part-* files (Node colab_download + Python drivePull)', async () => {
+    const waitZeroPartFiles = async (dir) => {
+      for (let i = 0; i < 40; i++) {
+        const parts = fs.existsSync(dir) ? fs.readdirSync(dir).filter((f) => f.includes('.part-')) : [];
+        if (parts.length === 0) return [];
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      return fs.existsSync(dir) ? fs.readdirSync(dir).filter((f) => f.includes('.part-')) : [];
+    };
+
+    // A) Node colab_download truncation & fallback rejection
+    const dlDir = path.join(tmpDir, 'dl-trunc');
+    fs.mkdirSync(dlDir, { recursive: true });
+    const srcSample = path.join(tmpDir, 'sample4k.bin');
+    fs.writeFileSync(srcSample, crypto.randomBytes(4096));
+    const sentinelPath = path.join(dlDir, 'sentinel.bin');
+    fs.writeFileSync(sentinelPath, 'sentinel-keep-intact', 'utf8');
+
+    await mcp.callTool('colab_ensure_runtime', { spec: 'gpu_t4' });
+    try {
+      const up = await mcp.callTool('colab_upload', { localPath: srcSample, remotePath: 'trunc/sample4k.bin' });
+      assert.equal(up.structuredContent.ok, true);
+
+      // A1) /files/ returns 200 OK with Content-Length: 4096, writes 512 bytes, destroys socket -> rejects on fresh path
+      mock.state.filesDownloadMode = 'truncate_with_cl';
+      const missingPath = path.join(dlDir, 'missing1.bin');
+      const r1 = await mcp.callTool('colab_download', { remotePath: 'trunc/sample4k.bin', localPath: missingPath });
+      assert.equal(r1.isError, true);
+      assert.equal(fs.existsSync(missingPath), false);
+      assert.deepEqual(await waitZeroPartFiles(dlDir), []);
+
+      // A2) /files/ truncation must not overwrite pre-existing sentinel destination
+      const r2 = await mcp.callTool('colab_download', { remotePath: 'trunc/sample4k.bin', localPath: sentinelPath });
+      assert.equal(r2.isError, true);
+      assert.equal(fs.readFileSync(sentinelPath, 'utf8'), 'sentinel-keep-intact');
+      assert.deepEqual(await waitZeroPartFiles(dlDir), []);
+
+      // A3) /files/ chunked 200 OK without Content-Length destroyed mid-stream -> res.on('close') with !res.complete rejects
+      mock.state.filesDownloadMode = 'truncate_chunked';
+      const missingChunked = path.join(dlDir, 'missing2.bin');
+      const r3 = await mcp.callTool('colab_download', { remotePath: 'trunc/sample4k.bin', localPath: missingChunked });
+      assert.equal(r3.isError, true);
+      assert.equal(fs.existsSync(missingChunked), false);
+      assert.deepEqual(await waitZeroPartFiles(dlDir), []);
+
+      // A4) /files/ 404 + /api/contents 500 -> throws and leaves sentinel intact with zero .part-* files
+      mock.state.filesDownloadMode = 'normal';
+      mock.state.disableFilesDownload = true;
+      mock.state.contentsDownloadMode = 'fail_500';
+      const r4 = await mcp.callTool('colab_download', { remotePath: 'trunc/sample4k.bin', localPath: sentinelPath });
+      assert.equal(r4.isError, true);
+      assert.equal(fs.readFileSync(sentinelPath, 'utf8'), 'sentinel-keep-intact');
+      assert.deepEqual(await waitZeroPartFiles(dlDir), []);
+
+      // A5) /files/ 404 + /api/contents truncated 512/4096 -> rejects and leaves sentinel intact with zero .part-* files
+      mock.state.contentsDownloadMode = 'truncate_with_cl';
+      const r5 = await mcp.callTool('colab_download', { remotePath: 'trunc/sample4k.bin', localPath: sentinelPath });
+      assert.equal(r5.isError, true);
+      assert.equal(fs.readFileSync(sentinelPath, 'utf8'), 'sentinel-keep-intact');
+      assert.deepEqual(await waitZeroPartFiles(dlDir), []);
+    } finally {
+      mock.state.filesDownloadMode = 'normal';
+      mock.state.contentsDownloadMode = 'normal';
+      mock.state.disableFilesDownload = false;
+      await mcp.callTool('colab_delete', {});
+    }
+    assert.equal(mock.state.runtimes.size, 0);
+
+    // B) Python drivePull truncation retry & exhaustion
+    const contentRoot = path.join(tmpDir, 'colab-content-pull-trunc');
+    const pulledDir = path.join(contentRoot, 'pulled');
+    fs.mkdirSync(pulledDir, { recursive: true });
+    mock.state.contentRoot = contentRoot;
+    mock.state.execPythonUserScripts = true;
+
+    const sha256 = (buf) => crypto.createHash('sha256').update(buf).digest('hex');
+    const drive = mock.state.drive;
+    const fTrunc = putMockDriveItem(drive, {
+      parentId: 'root',
+      name: 'trunc_pull',
+      mimeType: 'application/vnd.google-apps.folder',
+    });
+    const payload2k = crypto.randomBytes(2048);
+    const payload2kSha = sha256(payload2k);
+    putMockDriveItem(drive, { parentId: fTrunc.id, name: 'payload2k.bin', content: payload2k });
+
+    const noopScript = path.join(tmpDir, 'noop_pull_trunc.py');
+    fs.writeFileSync(noopScript, 'print("PULL_TRUNC_READY")\n', 'utf8');
+
+    try {
+      // B1) Attempt 1 truncates 256/2048 bytes and destroys socket; Attempt 2 succeeds with exact SHA-256
+      drive.truncateMediaAttempts = 1;
+      drive.mediaGetAttempts = 0;
+      const okDest = path.join(pulledDir, 'ok_after_retry.bin');
+      const pullOkRes = await mcp.callTool('colab_run_script', {
+        path: noopScript,
+        keep: false,
+        drivePull: [{ drivePath: 'trunc_pull/payload2k.bin', remotePath: 'pulled/ok_after_retry.bin' }],
+      });
+      assert.equal(pullOkRes.structuredContent.ok, true);
+      assert.equal(drive.mediaGetAttempts, 2);
+      assert.equal(drive.truncateMediaAttempts, 0);
+      assert.equal(sha256(fs.readFileSync(okDest)), payload2kSha);
+      assert.deepEqual(await waitZeroPartFiles(pulledDir), []);
+      assert.deepEqual(await waitZeroPartFiles(contentRoot), []);
+
+      // B2) All 3 attempts truncate 256/2048 bytes -> fails (ok: false), does not create destination or leak .part-*
+      drive.truncateMediaAttempts = 3;
+      drive.mediaGetAttempts = 0;
+      const neverCreated = path.join(pulledDir, 'never_created.bin');
+      const pullFailRes = await mcp.callTool('colab_run_script', {
+        path: noopScript,
+        keep: false,
+        drivePull: [{ drivePath: 'trunc_pull/payload2k.bin', remotePath: 'pulled/never_created.bin' }],
+      });
+      assert.equal(pullFailRes.isError, true);
+      assert.equal(drive.mediaGetAttempts, 3);
+      assert.equal(drive.truncateMediaAttempts, 0);
+      assert.equal(fs.existsSync(neverCreated), false);
+      assert.deepEqual(await waitZeroPartFiles(pulledDir), []);
+      assert.deepEqual(await waitZeroPartFiles(contentRoot), []);
+
+      // B3) All 3 attempts truncate against pre-existing destination -> sentinel stays intact with zero .part-*
+      const sentinelDrive = path.join(pulledDir, 'sentinel_drive.bin');
+      fs.writeFileSync(sentinelDrive, 'drive-sentinel-intact', 'utf8');
+      drive.truncateMediaAttempts = 3;
+      drive.mediaGetAttempts = 0;
+      const pullFailSentinel = await mcp.callTool('colab_run_script', {
+        path: noopScript,
+        keep: false,
+        drivePull: [{ drivePath: 'trunc_pull/payload2k.bin', remotePath: 'pulled/sentinel_drive.bin' }],
+      });
+      assert.equal(pullFailSentinel.isError, true);
+      assert.equal(drive.mediaGetAttempts, 3);
+      assert.equal(fs.readFileSync(sentinelDrive, 'utf8'), 'drive-sentinel-intact');
+      assert.deepEqual(await waitZeroPartFiles(pulledDir), []);
+      assert.deepEqual(await waitZeroPartFiles(contentRoot), []);
+      assert.equal(mock.state.runtimes.size, 0);
+    } finally {
+      drive.truncateMediaAttempts = 0;
+      mock.state.execPythonUserScripts = false;
+      mock.state.contentRoot = null;
+    }
+  });
+
+  await t.test('24. real-time colab_specs, formatSpecKey 11+ specs, dynamic spec resolution, and unknown spec rejection', async () => {
+    const expectedBuiltinSpecs = [
+      'cpu',
+      'cpu_highmem',
+      'gpu_a100',
+      'gpu_a100_highmem',
+      'gpu_g4',
+      'gpu_h100',
+      'gpu_l4',
+      'gpu_t4',
+      'gpu_t4_highmem',
+      'tpu_v5e1',
+      'tpu_v6e1',
+    ];
+    assert.deepEqual(Object.keys(SPECS).sort(), expectedBuiltinSpecs);
+    for (const k of expectedBuiltinSpecs) {
+      assert.equal(formatSpecKey(SPECS[k]), k);
+    }
+    assert.equal(
+      formatSpecKey({ variant: 'VARIANT_NPU', accelerator: 'X1', shape: 'SHAPE_EXTREME' }),
+      'npu_x1_extreme'
+    );
+    assert.equal(
+      formatSpecKey({ variant: 'VARIANT_TPU', accelerator: 'V6E1', shape: 'SHAPE_UNSPECIFIED' }),
+      'tpu_v6e1'
+    );
+    assert.equal(formatSpecKey({}), 'custom_none');
+
+    const b200Key = { accelerator: 'B200', shape: 'SHAPE_STANDARD', variant: 'VARIANT_GPU' };
+    const v100Key = { accelerator: 'V100', shape: 'SHAPE_STANDARD', variant: 'VARIANT_GPU' };
+    mock.state.runtimeSpecs = [
+      ...expectedBuiltinSpecs.map((k) => ({ key: SPECS[k], eligible: true })),
+      { key: b200Key, eligible: true },
+      { key: v100Key, eligible: false },
+    ];
+    mock.state.subscriptionTier = 'SUBSCRIPTION_TIER_PRO_PLUS';
+
+    const okScript = path.join(tmpDir, 'spec_run.py');
+    fs.writeFileSync(okScript, 'print("SPEC_OK")\n', 'utf8');
+
+    try {
+      const specsRes = await mcp.callTool('colab_specs', {});
+      const sc = specsRes.structuredContent;
+      assert.equal(sc.subscriptionTier, 'SUBSCRIPTION_TIER_PRO_PLUS');
+      assert.equal(sc.runtimeSpecs.length, 13);
+      for (const entry of sc.runtimeSpecs) {
+        assert.equal(entry.spec, formatSpecKey(entry.key));
+      }
+      const expectedAvailable = [...expectedBuiltinSpecs, 'gpu_b200'].sort();
+      assert.deepEqual(sc.availableSpecs, expectedAvailable);
+      assert.equal(sc.availableSpecs.includes('gpu_v100'), false);
+
+      // colab_ensure_runtime creates newly built-in specs (gpu_g4, tpu_v6e1) + dynamic future spec (gpu_b200)
+      const rtG4 = await mcp.callTool('colab_ensure_runtime', { spec: 'gpu_g4' });
+      assert.equal(rtG4.structuredContent.ok, true);
+      assert.equal(rtG4.structuredContent.spec, 'gpu_g4');
+      assert.deepEqual(mock.state.runtimes.get(rtG4.structuredContent.runtime).spec, SPECS.gpu_g4);
+
+      const rtTpu6 = await mcp.callTool('colab_ensure_runtime', { spec: 'tpu_v6e1' });
+      assert.equal(rtTpu6.structuredContent.ok, true);
+      assert.equal(rtTpu6.structuredContent.spec, 'tpu_v6e1');
+      assert.deepEqual(mock.state.runtimes.get(rtTpu6.structuredContent.runtime).spec, SPECS.tpu_v6e1);
+
+      const rtB200 = await mcp.callTool('colab_ensure_runtime', { spec: 'gpu_b200' });
+      assert.equal(rtB200.structuredContent.ok, true);
+      assert.equal(rtB200.structuredContent.spec, 'gpu_b200');
+      assert.deepEqual(mock.state.runtimes.get(rtB200.structuredContent.runtime).spec, b200Key);
+
+      const rtB200Reuse = await mcp.callTool('colab_ensure_runtime', { spec: 'gpu_b200' });
+      assert.equal(rtB200Reuse.structuredContent.reused, true);
+      assert.equal(rtB200Reuse.structuredContent.runtime, rtB200.structuredContent.runtime);
+
+      await mcp.callTool('colab_delete', {});
+      assert.equal(mock.state.runtimes.size, 0);
+
+      // colab_run_script creates newly built-in specs + dynamic future spec and cleans up
+      for (const [alias, expectedSpecObj] of [
+        ['gpu_g4', SPECS.gpu_g4],
+        ['tpu_v6e1', SPECS.tpu_v6e1],
+        ['gpu_b200', b200Key],
+      ]) {
+        mock.state.createdRuntimes.length = 0;
+        const runRes = await mcp.callTool('colab_run_script', { path: okScript, spec: alias, keep: false });
+        assert.equal(runRes.structuredContent.ok, true);
+        assert.equal(mock.state.createdRuntimes.length, 1);
+        assert.deepEqual(mock.state.createdRuntimes[0].runtimeSpec, expectedSpecObj);
+        assert.equal(mock.state.runtimes.size, 0);
+      }
+
+      // Genuinely unknown spec fails on both colab_ensure_runtime and colab_run_script
+      const beforeRtCount = mock.state.nextRt;
+      const badEnsure = await mcp.callTool('colab_ensure_runtime', { spec: 'gpu_nonexistent' });
+      assert.equal(badEnsure.isError, true);
+      assert.match(badEnsure.content[0].text, /unknown spec 'gpu_nonexistent'/);
+      assert.match(badEnsure.content[0].text, /gpu_b200/);
+
+      const badRun = await mcp.callTool('colab_run_script', { path: okScript, spec: 'gpu_nonexistent', keep: false });
+      assert.equal(badRun.isError, true);
+      assert.match(badRun.content[0].text, /unknown spec 'gpu_nonexistent'/);
+      assert.equal(mock.state.nextRt, beforeRtCount);
+      assert.equal(mock.state.runtimes.size, 0);
+    } finally {
+      mock.state.runtimeSpecs = null;
+      mock.state.subscriptionTier = null;
+    }
+  });
+
+  await t.test('25. previousRuntimeDeleted reflects delete_runtime failure vs success on spec switch', async () => {
+    const rt1Res = await mcp.callTool('colab_ensure_runtime', { spec: 'gpu_t4' });
+    assert.equal(rt1Res.structuredContent.ok, true);
+    const rt1 = rt1Res.structuredContent.runtime;
+
+    mock.state.failDeleteRuntimeOnce = true;
+    const rt2Res = await mcp.callTool('colab_ensure_runtime', { spec: 'gpu_a100', replaceExisting: true });
+    assert.equal(rt2Res.structuredContent.ok, true);
+    assert.equal(rt2Res.structuredContent.replacedRuntime, rt1);
+    assert.equal(rt2Res.structuredContent.previousRuntimeDeleted, false);
+    assert.equal(mock.state.failDeleteRuntimeOnce, false);
+    assert.equal(mock.state.runtimes.has(rt1), true);
+    const rt2 = rt2Res.structuredContent.runtime;
+
+    const rt3Res = await mcp.callTool('colab_ensure_runtime', { spec: 'gpu_l4', replaceExisting: true });
+    assert.equal(rt3Res.structuredContent.ok, true);
+    assert.equal(rt3Res.structuredContent.replacedRuntime, rt2);
+    assert.equal(rt3Res.structuredContent.previousRuntimeDeleted, true);
+    assert.equal(mock.state.runtimes.has(rt2), false);
+
+    await mcp.callTool('colab_delete', { runtime: rt1 });
+    await mcp.callTool('colab_delete', {});
+    assert.equal(mock.state.runtimes.size, 0);
+  });
+
+  await t.test('26. findGcloud guards unset LOCALAPPDATA and install.sh enforces pure LF via .gitattributes', async () => {
+    const savedLocalAppData = process.env.LOCALAPPDATA;
+    const savedGcloudCmd = process.env.GCLOUD_CMD;
+    try {
+      delete process.env.LOCALAPPDATA;
+      delete process.env.GCLOUD_CMD;
+      const found = findGcloud();
+      assert.equal(typeof found, 'string');
+      assert.ok(found.length > 0);
+      assert.equal(found.startsWith('Google'), false);
+      assert.ok(found === 'gcloud' || path.isAbsolute(found), `expected 'gcloud' or absolute path, got: ${found}`);
+
+      const customGcloud = path.join(tmpDir, 'custom-gcloud-bin');
+      fs.writeFileSync(customGcloud, '#!/bin/sh\n', 'utf8');
+      assert.equal(findGcloud(customGcloud), customGcloud);
+    } finally {
+      if (savedLocalAppData === undefined) delete process.env.LOCALAPPDATA;
+      else process.env.LOCALAPPDATA = savedLocalAppData;
+      if (savedGcloudCmd === undefined) delete process.env.GCLOUD_CMD;
+      else process.env.GCLOUD_CMD = savedGcloudCmd;
+    }
+
+    const installSh = fs.readFileSync(path.join(ROOT, 'install.sh'), 'utf8');
+    assert.equal(installSh.includes('\r'), false);
+    assert.ok(installSh.includes('\n'));
+
+    const gitattributes = fs.readFileSync(path.join(ROOT, '.gitattributes'), 'utf8');
+    assert.ok(gitattributes.includes('*.sh text eol=lf'));
   });
 });

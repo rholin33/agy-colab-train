@@ -2,6 +2,7 @@
 import fs from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
+import os from 'node:os';
 import path from 'node:path';
 import tls from 'node:tls';
 import { execFile } from 'node:child_process';
@@ -16,10 +17,30 @@ export const SPECS = {
   gpu_t4: { accelerator: 'T4', shape: 'SHAPE_STANDARD', variant: 'VARIANT_GPU' },
   gpu_t4_highmem: { accelerator: 'T4', shape: 'SHAPE_HIGHMEM', variant: 'VARIANT_GPU' },
   gpu_l4: { accelerator: 'L4', shape: 'SHAPE_STANDARD', variant: 'VARIANT_GPU' },
+  gpu_g4: { accelerator: 'G4', shape: 'SHAPE_STANDARD', variant: 'VARIANT_GPU' },
   gpu_a100: { accelerator: 'A100', shape: 'SHAPE_STANDARD', variant: 'VARIANT_GPU' },
+  gpu_a100_highmem: { accelerator: 'A100', shape: 'SHAPE_HIGHMEM', variant: 'VARIANT_GPU' },
   gpu_h100: { accelerator: 'H100', shape: 'SHAPE_STANDARD', variant: 'VARIANT_GPU' },
   cpu: { accelerator: 'NONE', shape: 'SHAPE_STANDARD', variant: 'VARIANT_CPU' },
+  cpu_highmem: { accelerator: 'NONE', shape: 'SHAPE_HIGHMEM', variant: 'VARIANT_CPU' },
+  tpu_v5e1: { accelerator: 'V5E1', shape: 'SHAPE_STANDARD', variant: 'VARIANT_TPU' },
+  tpu_v6e1: { accelerator: 'V6E1', shape: 'SHAPE_STANDARD', variant: 'VARIANT_TPU' },
 };
+
+/** Compute canonical lowercase spec alias (e.g. gpu_a100_highmem, cpu_highmem, tpu_v5e1). */
+export function formatSpecKey(key) {
+  const { variant, accelerator, shape } = key || {};
+  const shapeSuffix =
+    !shape || shape === 'SHAPE_STANDARD' || shape === 'SHAPE_UNSPECIFIED'
+      ? ''
+      : shape === 'SHAPE_HIGHMEM'
+        ? '_highmem'
+        : `_${String(shape).replace(/^SHAPE_/i, '').toLowerCase()}`;
+  if (variant === 'VARIANT_CPU') return `cpu${shapeSuffix}`;
+  if (variant === 'VARIANT_GPU') return `gpu_${String(accelerator || 'none').toLowerCase()}${shapeSuffix}`;
+  if (variant === 'VARIANT_TPU') return `tpu_${String(accelerator || 'none').toLowerCase()}${shapeSuffix}`;
+  return `${String(variant || 'custom').replace(/^VARIANT_/i, '').toLowerCase()}_${String(accelerator || 'none').toLowerCase()}${shapeSuffix}`;
+}
 
 export function isTransientOrTimeoutError(msg) {
   return /timeout|timed out|deadline|502|503|504|ETIMEDOUT|ECONNRESET|ECONNREFUSED|EAI_AGAIN|EPIPE|socket|terminated|closed|Request timeout|SSLEOFError|UNEXPECTED_EOF|Max retries exceeded|ConnectionResetError/i.test(
@@ -28,12 +49,18 @@ export function isTransientOrTimeoutError(msg) {
 }
 
 export function findGcloud(preferred) {
+  const home = os.homedir();
   const candidates = [
     preferred,
     process.env.GCLOUD_CMD,
     'C:\\Program Files (x86)\\Google\\Cloud SDK\\google-cloud-sdk\\bin\\gcloud.cmd',
     'C:\\Program Files\\Google\\Cloud SDK\\google-cloud-sdk\\bin\\gcloud.cmd',
-    path.join(process.env.LOCALAPPDATA || '', 'Google', 'Cloud SDK', 'google-cloud-sdk', 'bin', 'gcloud.cmd'),
+    process.env.LOCALAPPDATA
+      ? path.join(process.env.LOCALAPPDATA, 'Google', 'Cloud SDK', 'google-cloud-sdk', 'bin', 'gcloud.cmd')
+      : null,
+    '/opt/homebrew/bin/gcloud',
+    '/usr/local/bin/gcloud',
+    home ? path.join(home, 'google-cloud-sdk', 'bin', 'gcloud') : null,
     '/usr/bin/gcloud',
   ].filter(Boolean);
   for (const p of candidates) {
@@ -187,10 +214,16 @@ async function httpRequest(targetUrl, options = {}) {
 
   return new Promise((resolve, reject) => {
     let settled = false;
+    let cleanupStream = null;
     const fail = (err) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      if (cleanupStream) {
+        const fn = cleanupStream;
+        cleanupStream = null;
+        fn();
+      }
       if (tunnelSocket && !tunnelSocket.destroyed) tunnelSocket.destroy();
       reject(err);
     };
@@ -237,30 +270,54 @@ async function httpRequest(targetUrl, options = {}) {
         const partPath = `${responseStreamPath}.part-${randomUUID().slice(0, 8)}`;
         fs.mkdirSync(path.dirname(responseStreamPath), { recursive: true });
         const ws = fs.createWriteStream(partPath);
+        const removePart = () => {
+          try { fs.rmSync(partPath, { force: true }); } catch {}
+        };
+        cleanupStream = () => {
+          try { res.unpipe(ws); } catch {}
+          if (!ws.closed) ws.once('close', removePart);
+          try { ws.destroy(); } catch {}
+          removePart();
+        };
         let bytes = 0;
         res.on('data', (chunk) => {
           bytes += chunk.length;
         });
         res.pipe(ws);
+        const onStreamErr = (err) => {
+          fail(err);
+        };
         ws.on('finish', () => {
           if (settled) return;
+          if (!res.complete) {
+            onStreamErr(new Error(`Incomplete response stream (${method} ${u.pathname})`));
+            return;
+          }
+          if (!res.headers['content-encoding']) {
+            const cl = res.headers['content-length'];
+            if (cl !== undefined && /^\d+$/.test(String(cl).trim()) && bytes !== Number(cl)) {
+              onStreamErr(new Error(`Truncated response stream: got ${bytes}/${cl} bytes`));
+              return;
+            }
+          }
           try {
             fs.renameSync(partPath, responseStreamPath);
+            cleanupStream = null;
             settled = true;
             clearTimeout(timer);
             resolve({ status, headers: res.headers, bytes, bodyBuffer: Buffer.alloc(0), bodyText: '' });
           } catch (err) {
-            try { fs.rmSync(partPath, { force: true }); } catch {}
-            fail(err);
+            onStreamErr(err);
           }
         });
-        const onStreamErr = (err) => {
-          try { ws.destroy(); } catch {}
-          try { fs.rmSync(partPath, { force: true }); } catch {}
-          fail(err);
-        };
         ws.on('error', onStreamErr);
         res.on('error', onStreamErr);
+        res.on('aborted', () => onStreamErr(new Error(`Response stream aborted (${method} ${u.pathname})`)));
+        res.on('close', () => {
+          if (!res.complete && !settled) {
+            onStreamErr(new Error(`Response stream closed prematurely (${method} ${u.pathname})`));
+          }
+        });
         return;
       }
 
@@ -268,6 +325,10 @@ async function httpRequest(targetUrl, options = {}) {
       res.on('data', (chunk) => chunks.push(chunk));
       res.on('end', () => {
         if (settled) return;
+        if (!res.complete) {
+          fail(new Error(`Incomplete response (${method} ${u.pathname})`));
+          return;
+        }
         settled = true;
         clearTimeout(timer);
         const bodyBuffer = Buffer.concat(chunks);
@@ -279,13 +340,19 @@ async function httpRequest(targetUrl, options = {}) {
           bodyText: bodyBuffer.toString('utf8'),
         });
       });
+      res.on('aborted', () => fail(new Error(`Response aborted (${method} ${u.pathname})`)));
+      res.on('close', () => {
+        if (!res.complete && !settled) {
+          fail(new Error(`Response closed prematurely (${method} ${u.pathname})`));
+        }
+      });
       res.on('error', fail);
     });
 
     const timer = setTimeout(() => {
       const err = new Error(`Request timeout after ${timeoutMs}ms (${method} ${u.pathname})`);
-      req.destroy(err);
       fail(err);
+      req.destroy(err);
     }, timeoutMs);
 
     req.on('error', fail);
@@ -316,9 +383,9 @@ function clearTokenCacheIfGen(cloudSdkConfig, expectedGen) {
   return true;
 }
 
-/** Retrieve OAuth access token via ADC or manual override, with 45-min memory cache. */
-async function getAccessToken({ gcloudCmd, cloudSdkConfig, manualToken, forceRefresh = false } = {}) {
-  if (manualToken) return manualToken;
+/** Retrieve OAuth access token and its cache generation via ADC or manual override, with 45-min memory cache. */
+async function getAccessTokenWithGen({ gcloudCmd, cloudSdkConfig, manualToken, forceRefresh = false } = {}) {
+  if (manualToken) return { token: manualToken, gen: getTokenGen(cloudSdkConfig) };
   const cacheKey = getTokenKey(cloudSdkConfig);
   if (forceRefresh) {
     tokenCache.delete(cacheKey);
@@ -326,7 +393,7 @@ async function getAccessToken({ gcloudCmd, cloudSdkConfig, manualToken, forceRef
     tokenGen.set(cacheKey, (tokenGen.get(cacheKey) || 0) + 1);
   } else {
     const hit = tokenCache.get(cacheKey);
-    if (hit && Date.now() < hit.exp) return hit.token;
+    if (hit && Date.now() < hit.exp) return { token: hit.token, gen: hit.gen };
     const inflight = tokenInFlight.get(cacheKey);
     if (inflight) return inflight;
   }
@@ -366,9 +433,9 @@ async function getAccessToken({ gcloudCmd, cloudSdkConfig, manualToken, forceRef
 
     if (!out) throw new Error('no ADC token: run gcloud auth application-default login first');
     if ((tokenGen.get(cacheKey) || 0) === myGen) {
-      tokenCache.set(cacheKey, { token: out, exp: Date.now() + 45 * 60 * 1000 });
+      tokenCache.set(cacheKey, { token: out, exp: Date.now() + 45 * 60 * 1000, gen: myGen });
     }
-    return out;
+    return { token: out, gen: myGen };
   })();
 
   if (!forceRefresh) tokenInFlight.set(cacheKey, fetchPromise);
@@ -379,6 +446,11 @@ async function getAccessToken({ gcloudCmd, cloudSdkConfig, manualToken, forceRef
       tokenInFlight.delete(cacheKey);
     }
   }
+}
+
+/** Retrieve OAuth access token via ADC or manual override, with 45-min memory cache. */
+async function getAccessToken(opts = {}) {
+  return (await getAccessTokenWithGen(opts)).token;
 }
 
 function normalizeRemoteRelPath(remotePath) {
@@ -441,8 +513,7 @@ export function createColabClient(opts = {}) {
     const body = notify
       ? { jsonrpc: '2.0', method, params }
       : { jsonrpc: '2.0', id: randomUUID(), method, params };
-    const usedTokenGen = getTokenGen(opts.cloudSdkConfig);
-    const token = await getAccessToken(opts);
+    const { token, gen: usedTokenGen } = await getAccessTokenWithGen(opts);
     const usedSessionId = sessionId;
     const headers = {
       'content-type': 'application/json',

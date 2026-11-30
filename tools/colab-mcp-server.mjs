@@ -9,6 +9,7 @@ import {
   SPECS,
   createColabClient,
   findGcloud,
+  formatSpecKey,
   isTransientOrTimeoutError,
   normalizeRuntimeName,
   pickRuntime,
@@ -65,6 +66,7 @@ function withStateLock(fn) {
 }
 
 const activeEphemeralRuntimes = new Set();
+const pendingEphemeralCreates = new Set();
 let shuttingDown = false;
 
 async function deleteEphemeralRuntimeOnce(rt) {
@@ -144,13 +146,27 @@ async function isRuntimeAlive(runtimeName) {
   }
 }
 
-async function createRuntimeForSpec(spec) {
-  if (!SPECS[spec]) {
-    throw new Error(`unknown spec '${spec}'; valid options: ${Object.keys(SPECS).join(', ')}`);
+async function resolveRuntimeSpec(rawSpec) {
+  const norm = String(rawSpec || 'gpu_t4').trim().toLowerCase();
+  if (Object.hasOwn(SPECS, norm)) {
+    return { spec: norm, runtimeSpec: SPECS[norm] };
   }
+  const r = await client.callTool('list_runtime_specs', {});
+  const entries = Array.isArray(r.structured?.runtimeSpecs) ? r.structured.runtimeSpecs : [];
+  const match = entries.find((item) => item?.key && formatSpecKey(item.key) === norm);
+  if (match) {
+    return { spec: norm, runtimeSpec: match.key };
+  }
+  const liveAliases = entries.filter((e) => e?.key).map((e) => formatSpecKey(e.key));
+  const known = liveAliases.length > 0 ? [...new Set(liveAliases)] : Object.keys(SPECS);
+  throw new Error(`unknown spec '${rawSpec}'; available specs: ${known.join(', ')}`);
+}
+
+async function createRuntimeForSpec(spec, preResolved = null) {
+  const { runtimeSpec } = preResolved || (await resolveRuntimeSpec(spec));
   const rt = await client.callTool('create_runtime', {
     requestId: randomUUID(),
-    runtime: { runtimeSpec: SPECS[spec] },
+    runtime: { runtimeSpec },
   });
   const runtime = pickRuntime(rt.text) || rt.structured?.name || null;
   if (!runtime) return { ok: false, stage: 'create_runtime', detail: rt.text.slice(0, 500) };
@@ -159,39 +175,44 @@ async function createRuntimeForSpec(spec) {
 
 async function ensureManagedRuntime(spec = 'gpu_t4', { replaceExisting = true } = {}) {
   return withStateLock(async () => {
-    if (!SPECS[spec]) {
-      throw new Error(`unknown spec '${spec}'; valid options: ${Object.keys(SPECS).join(', ')}`);
-    }
+    const resolved = await resolveRuntimeSpec(spec);
+    const normSpec = resolved.spec;
     const st = loadState();
     let previousRuntime;
     let replacedRuntime;
     let previousRuntimeDeleted;
     if (st.runtime && Date.now() - (st.at || 0) < RUNTIME_TTL_MS) {
-      if (st.spec === spec) {
+      if (st.spec === normSpec) {
         if (await isRuntimeAlive(st.runtime)) {
-          return { ok: true, runtime: st.runtime, spec, reused: true };
+          return { ok: true, runtime: st.runtime, spec: normSpec, reused: true };
         }
         forgetRuntime(st.runtime);
       } else if (replaceExisting) {
-        await client.callTool('delete_runtime', { name: st.runtime }).catch(() => {});
+        let deleted = false;
+        try {
+          const del = await client.callTool('delete_runtime', { name: st.runtime });
+          deleted = !del.isError;
+        } catch {
+          deleted = false;
+        }
         forgetRuntime(st.runtime);
         replacedRuntime = st.runtime;
-        previousRuntimeDeleted = true;
+        previousRuntimeDeleted = deleted;
       } else {
         previousRuntime = st.runtime;
         previousRuntimeDeleted = false;
       }
     }
 
-    const created = await createRuntimeForSpec(spec);
+    const created = await createRuntimeForSpec(normSpec, resolved);
     if (!created.ok) return created;
     const { runtime } = created;
 
-    saveState({ runtime, spec, at: Date.now() });
+    saveState({ runtime, spec: normSpec, at: Date.now() });
     return {
       ok: true,
       runtime,
-      spec,
+      spec: normSpec,
       reused: false,
       ...(replacedRuntime ? { replacedRuntime, previousRuntimeDeleted } : {}),
       ...(previousRuntime ? { previousRuntime, previousRuntimeDeleted } : {}),
@@ -335,11 +356,30 @@ async function runDriveStep(runtime, session, retries, payload) {
 const tools = {
   colab_specs: {
     title: 'Available runtimes',
-    description: 'List Colab runtime specs and whether this account is eligible (T4/L4/A100/H100/CPU/TPU).',
+    description:
+      'Query real-time Colab account runtime eligibility, canonical spec aliases (availableSpecs), runtimeSpecs entries, and subscriptionTier.',
     inputSchema: { type: 'object', properties: {} },
     handler: async () => {
       const r = await client.callTool('list_runtime_specs', {});
-      return r.structured || r.text;
+      const sub = await client.callTool('get_subscription', {}).catch(() => null);
+      const subscriptionTier = sub && !sub.isError ? sub.structured?.tier || null : null;
+      if (r.structured && typeof r.structured === 'object') {
+        if (Array.isArray(r.structured.runtimeSpecs)) {
+          const runtimeSpecs = r.structured.runtimeSpecs.map((entry) => ({
+            ...entry,
+            ...(entry?.key ? { spec: formatSpecKey(entry.key) } : {}),
+          }));
+          const availableSpecs = [...new Set(runtimeSpecs.filter((e) => e.eligible && e.spec).map((e) => e.spec))].sort();
+          return {
+            ...r.structured,
+            runtimeSpecs,
+            availableSpecs,
+            ...(subscriptionTier ? { subscriptionTier } : {}),
+          };
+        }
+        return { ...r.structured, ...(subscriptionTier ? { subscriptionTier } : {}) };
+      }
+      return r.text;
     },
   },
 
@@ -352,8 +392,8 @@ const tools = {
       properties: {
         spec: {
           type: 'string',
-          enum: Object.keys(SPECS),
-          description: 'gpu_t4 / gpu_t4_highmem / gpu_l4 / gpu_a100 / gpu_h100 / cpu (default gpu_t4)',
+          description:
+            'Runtime spec alias (default gpu_t4). Common aliases: gpu_t4, gpu_t4_highmem, gpu_l4, gpu_g4, gpu_a100, gpu_a100_highmem, gpu_h100, cpu, cpu_highmem, tpu_v5e1, tpu_v6e1, or any alias returned by colab_specs.',
         },
         replaceExisting: {
           type: 'boolean',
@@ -373,7 +413,11 @@ const tools = {
       type: 'object',
       properties: {
         path: { type: 'string', description: 'Absolute or relative path to local .py script' },
-        spec: { type: 'string', enum: Object.keys(SPECS), description: 'Runtime spec (default gpu_t4)' },
+        spec: {
+          type: 'string',
+          description:
+            'Runtime spec alias (default gpu_t4). Common aliases: gpu_t4, gpu_t4_highmem, gpu_l4, gpu_g4, gpu_a100, gpu_a100_highmem, gpu_h100, cpu, cpu_highmem, tpu_v5e1, tpu_v6e1, or any alias returned by colab_specs.',
+        },
         keep: { type: 'boolean', description: 'Keep runtime alive for subsequent upload/run/download (default false)' },
         runtime: { type: 'string', description: 'Optional existing runtime name (runtimes/...)' },
         env: { type: 'object', additionalProperties: { type: 'string' }, description: 'Optional env vars injected into os.environ' },
@@ -450,16 +494,31 @@ const tools = {
         shouldDeleteRuntime = false;
       } else {
         if (shuttingDown) return { ok: false, error: 'server shutting down' };
-        const created = await createRuntimeForSpec(spec);
+        const createTask = (async () => {
+          const created = await createRuntimeForSpec(spec);
+          if (!created.ok) return created;
+          activeEphemeralRuntimes.add(created.runtime);
+          if (shuttingDown) {
+            await deleteEphemeralRuntimeOnce(created.runtime);
+            return { ok: false, error: 'server shutting down' };
+          }
+          return created;
+        })();
+        pendingEphemeralCreates.add(createTask);
+        let created;
+        try {
+          created = await createTask;
+        } finally {
+          pendingEphemeralCreates.delete(createTask);
+        }
         if (!created.ok) return created;
+        if (shuttingDown) {
+          await deleteEphemeralRuntimeOnce(created.runtime);
+          return { ok: false, error: 'server shutting down' };
+        }
         targetRuntime = created.runtime;
         reused = false;
         shouldDeleteRuntime = true;
-        activeEphemeralRuntimes.add(targetRuntime);
-        if (shuttingDown) {
-          await deleteEphemeralRuntimeOnce(targetRuntime);
-          return { ok: false, error: 'server shutting down' };
-        }
       }
       const retries = Math.min(36, Math.max(0, Number.isFinite(Number(maxReattach)) ? Math.trunc(Number(maxReattach)) : 6));
       const execId = executionId || randomUUID();
@@ -737,11 +796,11 @@ for (const sig of ['SIGINT', 'SIGTERM']) {
   process.on(sig, () => {
     if (shuttingDown) return;
     shuttingDown = true;
-    if (activeEphemeralRuntimes.size > 0) {
+    if (activeEphemeralRuntimes.size > 0 || pendingEphemeralCreates.size > 0) {
       const rawMs = Number(process.env.COLAB_SHUTDOWN_TIMEOUT_MS ?? '5000');
       const timeoutMs = Math.max(200, Number.isFinite(rawMs) ? rawMs : 5000);
       exitAfterSettled(
-        [...activeEphemeralRuntimes].map((rt) => deleteEphemeralRuntimeOnce(rt)),
+        [...[...activeEphemeralRuntimes].map((rt) => deleteEphemeralRuntimeOnce(rt)), ...pendingEphemeralCreates],
         timeoutMs
       );
     } else {
